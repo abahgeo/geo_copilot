@@ -5,6 +5,8 @@ Multi-Provider AI Profile Management, Secret Redaction, and Endpoint Validation 
 
 from __future__ import annotations
 
+import logging
+
 import ipaddress
 import re
 import urllib.parse
@@ -78,7 +80,7 @@ def validate_base_url(base_url: str) -> str | None:
         if ip.is_link_local or str(ip) == "100.100.100.200":
             return "Link-local / cloud metadata IP addresses are blocked for security."
     except ValueError:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 81)
     return None
 
 

@@ -9,7 +9,10 @@ and QGIS Proxy settings work out of the box when fetching `/models` or testing e
 
 from __future__ import annotations
 
+import logging
+
 import json
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -35,7 +38,7 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 
-from ..core.compat import exec_dialog, open_url_with_qgis_net, qt_enum
+from ..core.compat import capture_qgis_net_config, exec_dialog, open_url_with_qgis_net, qt_enum
 from ..core.profiles import ProviderProfile, default_provider_profiles, scrub_secrets, validate_base_url
 from ..core.settings import SettingsStore
 
@@ -135,6 +138,8 @@ class ProviderBar(QFrame):
 
 class ProviderProfilesDialog(QDialog):
     """Full CRUD dialog for OpenRouter, Google Gemini, OpenAI, Local Ollama/vLLM, and Custom endpoints."""
+
+    _async_result = pyqtSignal(str, object)
 
     def __init__(self, settings: SettingsStore, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -276,6 +281,9 @@ class ProviderProfilesDialog(QDialog):
         foot.addWidget(btn_save)
         root.addLayout(foot)
 
+        self._closed = False
+        self._async_result.connect(self._on_async_result)
+        self.finished.connect(self._mark_closed)
         self._rebuild_list()
 
     def _toggle_key_echo(self, shown: bool) -> None:
@@ -382,6 +390,34 @@ class ProviderProfilesDialog(QDialog):
             self._current_id = self._profiles[0].id
             self._rebuild_list()
 
+    def _mark_closed(self, *_args: object) -> None:
+        self._closed = True
+
+    def _on_async_result(self, kind: str, payload: object) -> None:
+        if self._closed or not isinstance(payload, dict):
+            return
+        if kind == "models":
+            if payload.get("error"):
+                self._lbl_test.setText(str(payload["error"]))
+                return
+            ids = list(payload.get("ids") or [])
+            pname = str(payload.get("profile_name") or "")
+            cur_m = str(payload.get("cur_model") or "")
+            if ids:
+                self._loading = True
+                try:
+                    self._cb_model.clear()
+                    self._cb_model.addItems(ids[:400])
+                    self._cb_model.setEditText(cur_m or ids[0])
+                finally:
+                    self._loading = False
+                self._sync_current_from_fields()
+                self._lbl_test.setText(f"Fetched {len(ids)} models from {pname}.")
+            else:
+                self._lbl_test.setText("Connected, but endpoint returned an empty `/models` list.")
+        elif kind == "test":
+            self._lbl_test.setText(str(payload.get("msg") or ""))
+
     def _fetch_models(self) -> None:
         self._sync_current_from_fields()
         prof = self._current_profile()
@@ -391,27 +427,24 @@ class ProviderProfilesDialog(QDialog):
         if err:
             self._lbl_test.setText(f"URL Error: {err}")
             return
-        req = urllib.request.Request(prof.models_url, headers=prof.build_headers(), method="GET")
-        try:
-            with open_url_with_qgis_net(req, timeout=20.0) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            items = data.get("data") if isinstance(data, dict) else []
-            ids = sorted({str(x.get("id") or "").strip() for x in (items or []) if isinstance(x, dict) and x.get("id")})
-            if ids:
-                cur_m = prof.model
-                self._loading = True
-                try:
-                    self._cb_model.clear()
-                    self._cb_model.addItems(ids[:400])
-                    self._cb_model.setEditText(cur_m or ids[0])
-                finally:
-                    self._loading = False
-                self._sync_current_from_fields()
-                self._lbl_test.setText(f"Fetched {len(ids)} models from {prof.name}.")
-            else:
-                self._lbl_test.setText("Connected, but endpoint returned an empty `/models` list.")
-        except Exception as exc:
-            self._lbl_test.setText(f"Fetch `/models` failed: {scrub_secrets(str(exc))}")
+        snap = ProviderProfile.from_dict(prof.to_dict())
+        net_cfg = capture_qgis_net_config()
+        self._lbl_test.setText(f"Fetching `/models` from {snap.name}...")
+
+        def _worker() -> None:
+            req = urllib.request.Request(snap.models_url, headers=snap.build_headers(), method="GET")
+            try:
+                with open_url_with_qgis_net(req, timeout=20.0, net_config=net_cfg) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                items = data.get("data") if isinstance(data, dict) else []
+                ids = sorted({str(x.get("id") or "").strip() for x in (items or []) if isinstance(x, dict) and x.get("id")})
+                if not self._closed:
+                    self._async_result.emit("models", {"ids": ids, "profile_name": snap.name, "cur_model": snap.model})
+            except Exception as exc:
+                if not self._closed:
+                    self._async_result.emit("models", {"error": f"Fetch `/models` failed: {scrub_secrets(str(exc))}"})
+
+        threading.Thread(target=_worker, name="geocopilot-fetch-models", daemon=True).start()
 
     def _test_connection(self) -> None:
         self._sync_current_from_fields()
@@ -425,32 +458,41 @@ class ProviderProfilesDialog(QDialog):
         if prof.requires_api_key and not prof.api_key:
             self._lbl_test.setText("Please enter an API Key before testing.")
             return
-        payload = {
-            "model": prof.model,
-            "messages": [{"role": "user", "content": "Reply with OK"}],
-            "max_tokens": 12,
-            "stream": False,
-        }
-        req = urllib.request.Request(
-            prof.chat_completions_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=prof.build_headers(),
-            method="POST",
-        )
-        try:
-            with open_url_with_qgis_net(req, timeout=25.0) as resp:
-                raw = json.loads(resp.read().decode("utf-8", errors="replace"))
-            reply = str((((raw.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
-            self._lbl_test.setText(f"Connection OK ({prof.model}): {reply[:80] or '200 OK'}")
-        except urllib.error.HTTPError as he:
-            detail = ""
+        snap = ProviderProfile.from_dict(prof.to_dict())
+        net_cfg = capture_qgis_net_config()
+        self._lbl_test.setText(f"Testing connection to {snap.name} ({snap.model})...")
+
+        def _worker() -> None:
+            payload = {
+                "model": snap.model,
+                "messages": [{"role": "user", "content": "Reply with OK"}],
+                "max_tokens": 12,
+                "stream": False,
+            }
+            req = urllib.request.Request(
+                snap.chat_completions_url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=snap.build_headers(),
+                method="POST",
+            )
             try:
-                detail = he.read().decode("utf-8", errors="replace")[:220]
-            except Exception:
-                pass
-            self._lbl_test.setText(f"HTTP {he.code}: {scrub_secrets(detail or str(he.reason))}")
-        except Exception as exc:
-            self._lbl_test.setText(f"Connection error: {scrub_secrets(str(exc))}")
+                with open_url_with_qgis_net(req, timeout=25.0, net_config=net_cfg) as resp:
+                    raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+                reply = str((((raw.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
+                msg = f"Connection OK ({snap.model}): {reply[:80] or '200 OK'}"
+            except urllib.error.HTTPError as he:
+                detail = ""
+                try:
+                    detail = he.read().decode("utf-8", errors="replace")[:220]
+                except Exception:
+                    logging.getLogger("geo_copilot").debug("HTTP error body read skipped in %s", __name__)
+                msg = f"HTTP {he.code}: {scrub_secrets(detail or str(he.reason))}"
+            except Exception as exc:
+                msg = f"Connection error: {scrub_secrets(str(exc))}"
+            if not self._closed:
+                self._async_result.emit("test", {"msg": msg})
+
+        threading.Thread(target=_worker, name="geocopilot-test-conn", daemon=True).start()
 
     def _save_and_accept(self) -> None:
         self._sync_current_from_fields()

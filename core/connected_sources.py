@@ -17,6 +17,8 @@ Thread-Safety & C++ SIP Crash Prevention:
 
 from __future__ import annotations
 
+import logging
+
 import copy
 import json
 import re
@@ -168,6 +170,20 @@ def _discover_from_qgs_settings(qs: Any) -> dict[str, BrowserConnectionEntry]:
                         "style_url": style_url,
                         "driver": cloud_driver,
                         "settings_group": base,
+                        "tileMatrixSet": str(qs.value(f"{base}/tileMatrixSet", "") or "").strip(),
+                        "crs": str(qs.value(f"{base}/crs", "") or "").strip(),
+                        "format": str(qs.value(f"{base}/format", "") or "").strip(),
+                        "styles": str(qs.value(f"{base}/styles", "") or "").strip(),
+                        "dpiMode": str(qs.value(f"{base}/dpiMode", "") or "").strip(),
+                        "contextualWMSLegend": str(qs.value(f"{base}/contextualWMSLegend", "") or "").strip(),
+                        "IgnoreGetMapUrl": str(qs.value(f"{base}/IgnoreGetMapUrl", "") or "").strip(),
+                        "IgnoreGetFeatureInfoUrl": str(qs.value(f"{base}/IgnoreGetFeatureInfoUrl", "") or "").strip(),
+                        "SmoothPixmapTransform": str(qs.value(f"{base}/SmoothPixmapTransform", "") or "").strip(),
+                        "InvertAxisOrientation": str(qs.value(f"{base}/InvertAxisOrientation", "") or "").strip(),
+                        "IgnoreAxisOrientation": str(qs.value(f"{base}/IgnoreAxisOrientation", "") or "").strip(),
+                        "pagingEnabled": str(qs.value(f"{base}/pagingEnabled", "") or "").strip(),
+                        "pageSize": str(qs.value(f"{base}/pageSize", "") or "").strip(),
+                        "preferCoordinatesForWfsT11": str(qs.value(f"{base}/preferCoordinatesForWfsT11", "") or "").strip(),
                     },
                 )
     return found
@@ -208,13 +224,14 @@ def discover_qgis_browser_connections(custom_qsettings: Any = None, *, force_ref
                             # CRITICAL: cached=True prevents qDeleteAll() UAF on QgsAbstractProviderConnection*
                             conns = md.connections(True) or {}
                         except Exception:
+                            logging.getLogger("geo_copilot").debug("Skipped item on fallback in %s:%d", __name__, 211)
                             continue
                         for name, conn_obj in conns.items():
                             raw_uri = ""
                             try:
                                 raw_uri = str(conn_obj.uri() or "")
                             except Exception:
-                                pass
+                                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 217)
                             auth_m = re.search(r"\bauthcfg=([A-Za-z0-9]{7})\b", raw_uri)
                             authcfg = auth_m.group(1) if auth_m else ""
                             ckey = f"{prov}::{name}"
@@ -228,7 +245,7 @@ def discover_qgis_browser_connections(custom_qsettings: Any = None, *, force_ref
                                 raw_params={"provider_connection": True},
                             )
             except Exception:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 231)
 
         # 2. QgsSettings Trees (WMS/WMTS, WCS, WFS/OAPIF, XYZ, Vector Tiles, ArcGIS REST, Cloud, STAC, Scenes, SensorThings)
         qs = custom_qsettings

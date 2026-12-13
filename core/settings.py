@@ -10,6 +10,8 @@ Thread-Safety Guarantee:
 
 from __future__ import annotations
 
+import logging
+
 import json
 import threading
 from typing import Any
@@ -81,7 +83,7 @@ class SettingsStore:
                         _MEM_FALLBACK[full_k] = val
                         return val
                 except Exception:
-                    pass
+                    logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 84)
             return default
 
     def set(self, key: str, value: Any) -> None:
@@ -92,7 +94,7 @@ class SettingsStore:
                 try:
                     self._qgs.setValue(full_k, value)
                 except Exception:
-                    pass
+                    logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 95)
 
     @property
     def provider_profiles(self) -> list[ProviderProfile]:
@@ -105,7 +107,7 @@ class SettingsStore:
                     if out:
                         return out
             except ValueError:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 108)
         defaults = default_provider_profiles()
         self.save_provider_profiles(defaults)
         return defaults

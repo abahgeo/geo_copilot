@@ -15,9 +15,12 @@ Strict Thread-Safety Invariant (Zero Worker-Thread C++ SIP Access):
 
 from __future__ import annotations
 
+import logging
+
 import json
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -25,7 +28,7 @@ from typing import Any, Callable
 
 from qgis.PyQt.QtCore import QObject, pyqtSignal
 
-from .compat import capture_qgis_net_config, open_url_with_qgis_net
+from .compat import capture_qgis_net_config, open_url_with_qgis_net, set_active_cancel_event
 from .connected_folders import format_connected_folders_prompt
 from .connected_sources import format_connected_sources_prompt
 from .output_guard import (
@@ -48,6 +51,8 @@ from .tool_registry import ToolRegistry
 MAX_AGENT_STEPS = 50
 MAX_FREE_META_TURNS = 12
 _FREE_META_TOOLS = frozenset({"search_qgis_tools", "enable_qgis_tools", "ask_user"})
+_VISUAL_QA_TOOLS = frozenset({"render_map", "set_layer_style", "set_layer_labels", "apply_cartographic_theme", "create_print_layout", "_test_map_snapshot"})
+_WORKER_PREFETCH_TOOLS = frozenset({"geocode", "reverse_geocode", "fetch_osm_overpass", "search_stac_catalog", "connection_inspect_catalog"})
 _DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$", re.IGNORECASE)
 _RAW_IMG_PREFIXES = ("iVBORw0KGgo", "/9j/4AAQ", "UklGR")
 
@@ -140,10 +145,90 @@ def compact_history(messages: list[dict[str, Any]], max_chars: int = 90000) -> t
     return [{"role": "user", "content": "\n".join(summary)}, *kept], True
 
 
+_ACTION_INTENT_RE = re.compile(
+    r"\b(load|muat|tambah(?:kan)?|buka|tampilkan|filter|seleksi|select|clip|buffer|dissolve|"
+    r"intersect(?:ion)?|overlay|reproject|proyeksi|hitung|buat(?:kan)?|ubah|ganti|atur|"
+    r"style|symbology|simbologi|choropleth|label(?:ing)?|layout|export|ekspor|simpan|"
+    r"hapus|remove|perbaiki|repair|fix|audit|geoqc|zoom|jalankan|eksekusi|execute|"
+    r"query|sql|pyqgis|add_data|spatial\s+join|merge|rapikan|lanjutkan|urutkan|ganti\s+warna)\b",
+    re.IGNORECASE,
+)
+_PURE_CONCEPTUAL_PREFIX_RE = re.compile(
+    r"^\s*(?:apa\s+itu|apa\s+arti|apa\s+bedanya|jelaskan|kenapa|mengapa|bagaimana\s+cara|"
+    r"what\s+is|what\s+does|explain|why\s+does|how\s+does)\b",
+    re.IGNORECASE,
+)
+_STRICT_IMPERATIVE_RE = re.compile(
+    r"\b(load|muat|tambah(?:kan)?|tampilkan|clip|buffer|dissolve|intersect|reproject|"
+    r"buat(?:kan)?|ubah|ganti|atur|export|ekspor|simpan|hapus|perbaiki|repair|"
+    r"jalankan|eksekusi|execute|add_data|zoom|seleksi|filter)\b",
+    re.IGNORECASE,
+)
+_EMBEDDED_TOOL_TAG_RE = re.compile(
+    r"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>|```(?:tool_call|function_call)\s*\n(\{[\s\S]*?\})\s*```",
+    re.IGNORECASE,
+)
+
+
+def prompt_requires_action_execution(prompt_text: str) -> bool:
+    """True when user prompt asks to execute/modify QGIS project state rather than pure conceptual Q&A."""
+    txt = str(prompt_text or "").strip()
+    if not txt:
+        return False
+    if _PURE_CONCEPTUAL_PREFIX_RE.search(txt) and not _STRICT_IMPERATIVE_RE.search(txt):
+        return False
+    return bool(_ACTION_INTENT_RE.search(txt))
+
+
+def extract_embedded_tool_calls(text: str, valid_tool_names: set[str]) -> tuple[list[dict[str, Any]], str]:
+    """Fallback parser for custom/local LLM gateways that emit `<tool_call>{...}</tool_call>` inside text."""
+    raw = str(text or "")
+    if not raw or not valid_tool_names:
+        return ([], raw)
+    recovered: list[dict[str, Any]] = []
+    spans_to_strip: list[tuple[int, int]] = []
+    for m in _EMBEDDED_TOOL_TAG_RE.finditer(raw):
+        blob = (m.group(1) or m.group(2) or "").strip()
+        if not blob:
+            continue
+        try:
+            obj = json.loads(blob)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        fname = str(obj.get("name") or obj.get("tool") or "").strip()
+        if not fname or fname not in valid_tool_names:
+            continue
+        fargs = obj.get("arguments") if "arguments" in obj else obj.get("parameters", {})
+        if isinstance(fargs, dict):
+            args_str = json.dumps(fargs, ensure_ascii=False)
+        elif isinstance(fargs, str):
+            args_str = fargs
+        else:
+            args_str = "{}"
+        recovered.append({
+            "id": f"call_{uuid.uuid4().hex[:10]}",
+            "type": "function",
+            "function": {"name": fname, "arguments": args_str},
+        })
+        spans_to_strip.append(m.span())
+    if not recovered:
+        return ([], raw)
+    cleaned_parts: list[str] = []
+    last = 0
+    for s, e in spans_to_strip:
+        cleaned_parts.append(raw[last:s])
+        last = e
+    cleaned_parts.append(raw[last:])
+    return (recovered, "".join(cleaned_parts).strip())
+
+
 class GeoCopilotSession(QObject):
     """Thread-safe multi-provider SSE agent engine with zero worker-thread QGIS C++ access."""
 
     token_received = pyqtSignal(str, str)                     # (run_id, delta_text)
+    streaming_reset_requested = pyqtSignal(str)               # (run_id) — clears premature card on gate retry
     status_changed = pyqtSignal(str, str)                     # (run_id, status_line)
     tool_started = pyqtSignal(str, str, str, object)          # (run_id, tc_id, tool_name, args)
     tool_finished = pyqtSignal(str, str, str, object)         # (run_id, tc_id, tool_name, result)
@@ -175,6 +260,7 @@ class GeoCopilotSession(QObject):
         self._active_cancels: dict[str, threading.Event] = {}
         self._waiters: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
         self._latest_ctx_snapshot: dict[str, Any] = {}
+        self._shutting_down = False
 
         self.preflight_dispatch_requested.connect(self._preflight_on_main_thread)
         self.main_dispatch_requested.connect(self._execute_on_main_thread)
@@ -191,6 +277,15 @@ class GeoCopilotSession(QObject):
             else:
                 for ev in self._active_cancels.values():
                     ev.set()
+
+    def shutdown(self) -> None:
+        """Cleanly cancels all background runs and suppresses late signal emissions during plugin unload."""
+        with self._lock:
+            self._shutting_down = True
+            for ev in self._active_cancels.values():
+                ev.set()
+            for w_ev, _w_box in self._waiters.values():
+                w_ev.set()
 
     def is_running(self) -> bool:
         with self._lock:
@@ -243,12 +338,17 @@ class GeoCopilotSession(QObject):
             try:
                 self._on_before_first_write(f"Before {tool_name}")
             except Exception:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 246)
 
+        with self._lock:
+            run_cancel_ev = self._active_cancels.get(run_id)
+        set_active_cancel_event(run_cancel_ev)
         try:
             res = self._registry.execute(tool_name, parsed)
         except Exception as exc:
             res = {"_error": f"{type(exc).__name__}: {exc}", "code": "EXECUTION_EXCEPTION"}
+        finally:
+            set_active_cancel_event(None)
 
         digest = None
         sym_qa = None
@@ -258,7 +358,7 @@ class GeoCopilotSession(QObject):
             if need_symbolic_qa:
                 sym_qa = inspect_cartographic_state()
         except Exception:
-            pass
+            logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 261)
 
         try:
             fresh_ctx = self._context_provider()
@@ -266,7 +366,7 @@ class GeoCopilotSession(QObject):
                 with self._lock:
                     self._latest_ctx_snapshot = fresh_ctx
         except Exception:
-            pass
+            logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 269)
 
         with self._lock:
             entry = self._waiters.get(tc_id)
@@ -466,6 +566,23 @@ class GeoCopilotSession(QObject):
             },
         )
 
+    def _prefetch_tool_in_worker(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        net_config: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Runs pure-Python HTTP network I/O on the background worker thread (ZERO Qt/QGIS C++ access!)."""
+        try:
+            if tool_name == "connection_inspect_catalog":
+                from ..tools.browser_connection_tools import prefetch_connection_catalog
+                return prefetch_connection_catalog(args, self._settings, net_config=net_config)
+            from ..tools.open_geodata_tools import prefetch_open_geodata
+            return prefetch_open_geodata(tool_name, args, net_config=net_config)
+        except Exception as exc:
+            logging.getLogger("geo_copilot").debug("Worker prefetch skipped for %s: %s", tool_name, exc)
+            return None
+
     def _wait_on_main_preflight(self, tool_name: str, args: dict[str, Any], cancel_ev: threading.Event) -> dict[str, Any] | None:
         waiter_id = f"pf-{uuid.uuid4().hex[:10]}"
         ev = threading.Event()
@@ -499,11 +616,15 @@ class GeoCopilotSession(QObject):
         wrote_checkpoint = False
         final_text = ""
         executed_tools: list[str] = []
+        successful_tools: list[str] = []
+        failed_tools: list[tuple[str, str]] = []
         max_steps = min(MAX_AGENT_STEPS, get_step_budget(effort))
         work_steps_used = 0
         meta_turns_used = 0
         grace_granted = False
         last_step_had_error = False
+        gate_retries = 0
+        max_gate_retries = 2
         pending_tool_names: list[str] = []
 
         try:
@@ -570,6 +691,98 @@ class GeoCopilotSession(QObject):
 
                 tool_calls = asst_msg.get("tool_calls") or []
                 if not tool_calls:
+                    needs_action = (
+                        mode != "ask"
+                        and prof.supports_tools
+                        and prompt_requires_action_execution(initial_prompt)
+                    )
+                    zero_tool_violation = needs_action and (len(successful_tools) == 0)
+                    unresolved_err_violation = last_step_had_error and (mode != "ask") and prof.supports_tools
+
+                    if zero_tool_violation or unresolved_err_violation:
+                        err_detail = (
+                            f"{failed_tools[-1][0]}: {failed_tools[-1][1]}"
+                            if failed_tools
+                            else "tidak ada tool QGIS yang dijalankan (hanya teks narasi)"
+                        )
+                        if (not is_final_synthesis) and gate_retries < max_gate_retries:
+                            gate_retries += 1
+                            self.streaming_reset_requested.emit(run_id)
+                            final_text = ""
+                            self.status_changed.emit(
+                                run_id,
+                                f"Verifikasi gagal ({gate_retries}/{max_gate_retries}) · Memaksa eksekusi tool...",
+                            )
+                            retry_directive = (
+                                "[EXECUTION GATE REJECTED — DO NOT CLAIM COMPLETION]: "
+                                f"Alasan: {err_detail}. "
+                                "Jangan menulis narasi proses dalam teks saja. Panggil structured tool QGIS secara langsung "
+                                "(`add_data`, `workspace_load_to_canvas`, `connection_load_to_canvas`, `run_processing`, "
+                                "`set_layer_style`, `zoom_to_layer`, dsb. — hindari `execute_pyqgis_code` kecuali benar-benar wajib) "
+                                "untuk mengeksekusi permintaan pengguna sekarang."
+                            )
+                            with self._lock:
+                                self._threads.setdefault(thread_id, []).append({"role": "user", "content": retry_directive})
+                            continue
+
+                        # Exhausted 2x internal auto-retries -> deterministic AskUserQuestionCard -> Fail-Closed
+                        self.streaming_reset_requested.emit(run_id)
+                        if not is_final_synthesis:
+                            gate_tc_id = f"gate_{uuid.uuid4().hex[:8]}"
+                            g_ev = threading.Event()
+                            g_box: dict[str, Any] = {}
+                            with self._lock:
+                                self._waiters[gate_tc_id] = (g_ev, g_box)
+                            self.question_needed.emit(
+                                run_id,
+                                gate_tc_id,
+                                {
+                                    "question": (
+                                        f"Eksekusi belum terverifikasi setelah {gate_retries}x percobaan otomatis "
+                                        f"({err_detail}). Tugas BELUM selesai. Pilih langkah lanjutan:"
+                                    ),
+                                    "options": [
+                                        "Coba ulang paksa lewat structured tool",
+                                        "Hentikan & tandai Belum Selesai",
+                                    ],
+                                },
+                            )
+                            self.status_changed.emit(run_id, "Menunggu konfirmasi pemulihan eksekusi...")
+                            while not g_ev.wait(0.25):
+                                if cancel_ev.is_set():
+                                    with self._lock:
+                                        self._waiters.pop(gate_tc_id, None)
+                                    self._finalize_and_emit(run_id, thread_id, "cancelled", "", in_tok, out_tok, effort, executed_tools)
+                                    return
+                            with self._lock:
+                                self._waiters.pop(gate_tc_id, None)
+                            user_choice = str((g_box.get("payload") or {}).get("user_answer") or "").strip()
+                            if user_choice and "hentikan" not in user_choice.lower() and "belum selesai" not in user_choice.lower():
+                                gate_retries = max(0, max_gate_retries - 1)
+                                final_text = ""
+                                with self._lock:
+                                    self._threads.setdefault(thread_id, []).append({
+                                        "role": "user",
+                                        "content": (
+                                            f"[USER RECOVERY CHOICE]: {user_choice}. "
+                                            "Eksekusi sekarang menggunakan structured tool QGIS yang valid; dilarang menjawab dengan teks saja."
+                                        ),
+                                    })
+                                continue
+
+                        fail_msg = (
+                            f"**Tugas belum selesai (Fail-Closed)** — eksekusi tool tidak terverifikasi "
+                            f"({err_detail}). Tidak ada perubahan yang dapat dikonfirmasi pada `map canvas` / `QgsProject`."
+                        )
+                        with self._lock:
+                            self._threads.setdefault(thread_id, []).append({"role": "assistant", "content": fail_msg})
+                        self._finalize_and_emit(
+                            run_id, thread_id, "incomplete", fail_msg, in_tok, out_tok, effort, executed_tools,
+                            steps_used=max(1, min(work_steps_used, max_steps)) if executed_tools else 1,
+                            max_steps=max_steps,
+                        )
+                        return
+
                     with self._lock:
                         self._threads.setdefault(thread_id, []).append(asst_msg)
                     self._finalize_and_emit(
@@ -611,18 +824,37 @@ class GeoCopilotSession(QObject):
                     tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
                     fn = tc.get("function") or {}
                     fn_name = str(fn.get("name") or "").strip()
-                    raw_a = fn.get("arguments") or "{}"
-                    try:
-                        args = json.loads(raw_a) if isinstance(raw_a, str) and raw_a.strip() else (raw_a if isinstance(raw_a, dict) else {})
-                    except ValueError:
+                    raw_a = fn.get("arguments")
+                    args_parse_err = ""
+                    args: dict[str, Any] = {}
+                    if isinstance(raw_a, dict):
+                        args = raw_a
+                    elif raw_a is None or (isinstance(raw_a, str) and not raw_a.strip()):
                         args = {}
-                    if not isinstance(args, dict):
-                        args = {}
+                    elif isinstance(raw_a, str):
+                        try:
+                            parsed_a = json.loads(raw_a)
+                            if isinstance(parsed_a, dict):
+                                args = parsed_a
+                            else:
+                                args_parse_err = f"Tool arguments for `{fn_name}` must be a JSON object."
+                        except ValueError as exc:
+                            args_parse_err = f"Malformed or truncated JSON arguments for `{fn_name}`: {exc}"
+                    else:
+                        args_parse_err = f"Unsupported arguments payload type for `{fn_name}`."
 
                     digest_obj = None
                     sym_qa_obj = None
 
-                    if fn_name == "search_qgis_tools":
+                    if args_parse_err:
+                        payload_obj = {
+                            "_error": args_parse_err,
+                            "code": "MALFORMED_TOOL_ARGS",
+                            "suggestion": "Resend complete, valid JSON arguments (or split into a structured tool call instead of long PyQGIS code).",
+                        }
+                        self.tool_started.emit(run_id, tc_id, fn_name or "tool", {})
+                        self.tool_finished.emit(run_id, tc_id, fn_name or "tool", payload_obj)
+                    elif fn_name == "search_qgis_tools":
                         payload_obj = self._registry.search(
                             str(args.get("query") or ""),
                             str(args.get("category") or "all"),
@@ -658,7 +890,9 @@ class GeoCopilotSession(QObject):
                     else:
                         spec = self._registry.get_tool(fn_name)
                         if spec is None:
-                            payload_obj = {"_error": f"Tool '{fn_name}' is not registered. Call `search_qgis_tools` first."}
+                            payload_obj = {"_error": f"Tool '{fn_name}' is not registered. Call `search_qgis_tools` first.", "code": "UNKNOWN_TOOL"}
+                            self.tool_started.emit(run_id, tc_id, fn_name or "unknown_tool", args)
+                            self.tool_finished.emit(run_id, tc_id, fn_name or "unknown_tool", payload_obj)
                         else:
                             eff_danger = spec.effective_danger(args)
                             if mode == "ask" and eff_danger != "read":
@@ -666,6 +900,8 @@ class GeoCopilotSession(QObject):
                                     "_error": f"Tool `{fn_name}` requires write permission, but current mode is ASK (Read-Only). Switch permission mode to Careful or Autopilot.",
                                     "code": "READ_ONLY_MODE",
                                 }
+                                self.tool_started.emit(run_id, tc_id, fn_name, args)
+                                self.tool_finished.emit(run_id, tc_id, fn_name, payload_obj)
                             else:
                                 pf = self._wait_on_main_preflight(fn_name, args, cancel_ev)
                                 if pf is None:
@@ -678,6 +914,8 @@ class GeoCopilotSession(QObject):
                                         "suggestion": pf.get("suggestion", ""),
                                         "facts": pf.get("facts", {}),
                                     }
+                                    self.tool_started.emit(run_id, tc_id, fn_name, args)
+                                    self.tool_finished.emit(run_id, tc_id, fn_name, payload_obj)
                                 else:
                                     approved = True
                                     if self._needs_user_approval(eff_danger, mode, fn_name, spec.always_confirm):
@@ -701,6 +939,8 @@ class GeoCopilotSession(QObject):
 
                                     if not approved:
                                         payload_obj = {"_error": f"User declined execution of `{fn_name}`.", "code": "USER_DENIED"}
+                                        self.tool_started.emit(run_id, tc_id, fn_name, args)
+                                        self.tool_finished.emit(run_id, tc_id, fn_name, payload_obj)
                                     else:
                                         dispatch_args = dict(args)
                                         if eff_danger != "read" and not wrote_checkpoint:
@@ -709,16 +949,21 @@ class GeoCopilotSession(QObject):
 
                                         executed_tools.append(fn_name)
                                         self.tool_started.emit(run_id, tc_id, fn_name, args)
+                                        if fn_name in _WORKER_PREFETCH_TOOLS and not cancel_ev.is_set():
+                                            pre_data = self._prefetch_tool_in_worker(fn_name, dispatch_args, net_config)
+                                            if pre_data is not None:
+                                                dispatch_args["_prefetched"] = pre_data
                                         ex_ev = threading.Event()
                                         ex_box: dict[str, Any] = {}
                                         with self._lock:
                                             self._waiters[tc_id] = (ex_ev, ex_box)
+                                        need_sym_qa = (not prof.supports_vision) and (fn_name in _VISUAL_QA_TOOLS)
                                         self.main_dispatch_requested.emit(
                                             run_id,
                                             tc_id,
                                             fn_name,
                                             dispatch_args,
-                                            not prof.supports_vision,
+                                            need_sym_qa,
                                         )
                                         while not ex_ev.wait(0.25):
                                             if cancel_ev.is_set():
@@ -737,6 +982,9 @@ class GeoCopilotSession(QObject):
 
                     if isinstance(payload_obj, dict) and payload_obj.get("_error"):
                         last_step_had_error = True
+                        failed_tools.append((fn_name or "tool", str(payload_obj.get("_error") or "error")[:140]))
+                    elif fn_name not in _FREE_META_TOOLS:
+                        successful_tools.append(fn_name)
 
                     imgs: list[str] = []
                     clean_res = _extract_images(scrub_payload(payload_obj), imgs)
@@ -832,9 +1080,19 @@ class GeoCopilotSession(QObject):
             method="POST",
         )
 
+        valid_tool_names = {
+            str((t.get("function") or {}).get("name") or "").strip()
+            for t in (tools or [])
+            if isinstance(t, dict)
+        }
+        valid_tool_names.discard("")
+
         text_parts: list[str] = []
+        pending_delta: list[str] = []
+        last_emit_t = 0.0
         reasoning_parts: list[str] = []
         tc_acc: dict[int, dict[str, Any]] = {}
+        last_tc_idx: int | None = None
         p_tok = 0
         c_tok = 0
 
@@ -845,7 +1103,7 @@ class GeoCopilotSession(QObject):
             try:
                 detail = http_err.read().decode("utf-8", errors="replace")[:500]
             except Exception:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 848)
             raise RuntimeError(f"HTTP {http_err.code} from {prof.name}: {detail or http_err.reason}") from http_err
 
         with resp:
@@ -853,12 +1111,19 @@ class GeoCopilotSession(QObject):
             if "text/event-stream" not in ctype:
                 raw_json = json.loads(resp.read().decode("utf-8", errors="replace"))
                 choice = ((raw_json.get("choices") or [{}])[0]).get("message") or {}
-                txt = str(choice.get("content") or "")
+                asst_non_sse = choice if choice.get("role") else {"role": "assistant", **choice}
+                txt = str(asst_non_sse.get("content") or "")
+                if not asst_non_sse.get("tool_calls") and valid_tool_names and txt:
+                    recovered_tc, cleaned_txt = extract_embedded_tool_calls(txt, valid_tool_names)
+                    if recovered_tc:
+                        asst_non_sse["tool_calls"] = recovered_tc
+                        asst_non_sse["content"] = cleaned_txt or None
+                        txt = cleaned_txt
                 if txt:
                     self.token_received.emit(run_id, txt)
                 usage = raw_json.get("usage") or {}
                 return {
-                    "assistant_message": choice if choice.get("role") else {"role": "assistant", **choice},
+                    "assistant_message": asst_non_sse,
                     "prompt_tokens": int(usage.get("prompt_tokens", 0)),
                     "completion_tokens": int(usage.get("completion_tokens", 0)),
                 }
@@ -875,6 +1140,7 @@ class GeoCopilotSession(QObject):
                 try:
                     chunk = json.loads(data_str)
                 except ValueError:
+                    logging.getLogger("geo_copilot").debug("Skipped item on fallback in %s:%d", __name__, 878)
                     continue
 
                 if isinstance(chunk.get("usage"), dict):
@@ -889,13 +1155,28 @@ class GeoCopilotSession(QObject):
                 if delta.get("content"):
                     piece = str(delta["content"])
                     text_parts.append(piece)
-                    self.token_received.emit(run_id, piece)
+                    pending_delta.append(piece)
+                    now_t = time.monotonic()
+                    if (now_t - last_emit_t) >= 0.04 and not self._shutting_down:
+                        self.token_received.emit(run_id, "".join(pending_delta))
+                        pending_delta.clear()
+                        last_emit_t = now_t
 
                 if delta.get("reasoning_content"):
                     reasoning_parts.append(str(delta["reasoning_content"]))
 
                 for tc_delta in (delta.get("tool_calls") or []):
-                    idx = int(tc_delta.get("index", 0))
+                    raw_idx = tc_delta.get("index")
+                    if raw_idx is not None:
+                        idx = int(raw_idx)
+                    elif tc_delta.get("id") and (
+                        last_tc_idx is None
+                        or tc_acc.get(last_tc_idx, {}).get("id") not in ("", str(tc_delta["id"]))
+                    ):
+                        idx = len(tc_acc)
+                    else:
+                        idx = last_tc_idx if last_tc_idx is not None else 0
+                    last_tc_idx = idx
                     slot = tc_acc.setdefault(idx, {
                         "id": "",
                         "type": "function",
@@ -911,7 +1192,12 @@ class GeoCopilotSession(QObject):
                     if fn_d.get("arguments"):
                         slot["function"]["arguments"] += str(fn_d["arguments"])
 
-        asst: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts) or None}
+        if pending_delta and not self._shutting_down and not cancel_ev.is_set():
+            self.token_received.emit(run_id, "".join(pending_delta))
+            pending_delta.clear()
+
+        full_txt = "".join(text_parts)
+        asst: dict[str, Any] = {"role": "assistant", "content": full_txt or None}
         if reasoning_parts:
             asst["reasoning_content"] = "".join(reasoning_parts)
         if tc_acc:
@@ -922,5 +1208,11 @@ class GeoCopilotSession(QObject):
                     item["id"] = f"call_{uuid.uuid4().hex[:10]}"
                 ordered.append(item)
             asst["tool_calls"] = ordered
+        elif valid_tool_names and full_txt:
+            recovered_tc, cleaned_txt = extract_embedded_tool_calls(full_txt, valid_tool_names)
+            if recovered_tc:
+                asst["tool_calls"] = recovered_tc
+                asst["content"] = cleaned_txt or None
+                self.streaming_reset_requested.emit(run_id)
 
         return {"assistant_message": asst, "prompt_tokens": p_tok, "completion_tokens": c_tok}

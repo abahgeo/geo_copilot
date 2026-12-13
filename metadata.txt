@@ -3,32 +3,36 @@ name=Geo Copilot
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 supportsQt6=True
-description=Standalone multi-provider geospatial AI copilot for QGIS with Connected Folders, QGIS Browser Connections (PostGIS, MS SQL, Oracle, OGC, STAC, Cloud, Scenes, SensorThings), Image Vision, and an OGC/ISO-19157 Spatial Intelligence Harness.
-version=1.0.0
-author=Geo Copilot Contributors
-email=local@geo-copilot.invalid
+description=Multi-provider geospatial AI copilot for QGIS with GeoQC topology auditing, Connected Folders, QGIS Browser Connections, Image Vision, and OGC geoprocessing.
+version=1.0.2
+author=abahgeo
+email=bakhtiar.arif.mujianto@gmail.com
 about=
-    Geo Copilot is a clean-room, open-source multi-provider geospatial AI copilot built natively for QGIS 3.28 through QGIS 4 (Qt5 and Qt6) on Windows, macOS, and Linux.
+    Geo Copilot is a clean-room, open-source multi-provider geospatial AI copilot built natively for QGIS 3.28 through QGIS 4 (Qt5 and Qt6) on Windows, macOS, and Linux, requiring zero external pip dependencies.
 
-    • Multi-Provider AI & Image Vision: Connect directly to OpenRouter, Google Gemini (OpenAI-compatible), OpenAI, or local Ollama and vLLM servers with zero intermediary cloud servers or telemetry.
-    • Gold-Standard Spatial Harness: Automatic local UTM and multi-zone Equal-Area CRS advisor (with SRGI2013 awareness), Anti-MAUP area-weighted spatial aggregation, DE-9IM predicate enforcement, ColorBrewer 2.0 cartography compiler, Symbolic Cartographic QA (even for text-only models), and OGC GeoPackage + SLD + ISO 19157-1 lineage export.
-    • Connected Folders: Mount multiple local workspace folders (Read-Only or Read and Write, toggleable anytime) with Shapefile/raster sidecar grouping and Windows NTFS mandatory file-lock protection.
-    • QGIS Browser Connections Bridge: Auto-discovers saved QGIS Browser connections (PostgreSQL/PostGIS, MS SQL Server, Oracle, SpatiaLite, WMS/WMTS, WFS/OGC API-Features, WCS, STAC, XYZ, Vector Tiles, ArcGIS REST, Cloud VSI, 3D Scenes, and OGC SensorThings) with per-connection Active and Read-Only / Read and Write governance and zero credential exposure via QgsAuthManager.
+    - Multi-Provider AI and Image Vision: Connect directly to OpenRouter, Google Gemini (OpenAI-compatible), OpenAI, or local Ollama, LM Studio, and vLLM gateways with zero intermediary cloud relay or telemetry.
+    - Native GeoQC Spatial Quality and Topology Suite: In-process geometry, polygon-coverage, CRS/datum, and road-network auditing with size-normalized quality scoring (0-100), 5 built-in Indonesian presets (batas-administrasi, bidang-tanah, kawasan-hutan, jalan, konsesi-kawasan-hutan), pinpointing QC_Issues layers, non-destructive safe repair, and standalone HTML reports.
+    - Gold-Standard Spatial Harness: Automatic local UTM and multi-zone Equal-Area CRS advisor (with SRGI2013 awareness), Anti-MAUP area-weighted spatial aggregation, DE-9IM predicate enforcement, ColorBrewer 2.0 cartography compiler, automatic cartographic layer ordering (Point -> Line -> Polygon -> Raster -> Basemap), Symbolic Cartographic QA, and OGC GeoPackage + SLD + ISO 19157-1 lineage export.
+    - Connected Folders and Layers Panel Drag-and-Drop: Drag layers or groups directly from the QGIS Layers panel into prompts, and mount local workspace folders (Read-Only or Read and Write) with Windows NTFS file-lock protection.
+    - QGIS Browser Connections Bridge: Auto-discovers saved QGIS Browser connections (PostgreSQL/PostGIS, MS SQL Server, Oracle, SpatiaLite, WMS/WMTS, WFS/OGC API-Features, WCS, STAC, XYZ, Vector Tiles, ArcGIS REST, Cloud VSI, 3D Scenes, and OGC SensorThings) with per-connection governance and zero credential exposure via QgsAuthManager.
 
-homepage=https://qgis.org
-repository=https://qgis.org
-tracker=https://qgis.org
-category=Plugins
+homepage=https://github.com/bakhtiargithub/geo_copilot
+repository=https://github.com/bakhtiargithub/geo_copilot
+tracker=https://github.com/bakhtiargithub/geo_copilot/issues
 icon=icons/logo.png
 experimental=False
 deprecated=False
 server=False
 hasProcessingProvider=no
 license=GPL-2.0-or-later
-tags=ai,copilot,geoai,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis
+tags=ai,copilot,geoai,geoqc,topology,quality control,gis,spatial analysis,geoprocessing,postgis,ogc,stac,cartography,symbology,layout,ollama,gemini,openrouter,openai,pyqgis
 changelog=
+    1.0.2
+    - Stability and Anti-Crash Overhaul: eliminated dual-libgeos Shapely ABI crashes in favor of native C++ QgsGeometry + QgsSpatialIndex, isolated QgsProcessingContext ownership, added map-canvas render quiescence guards, 35ms streaming token coalescer, NoGeometry attribute scans, and off-main-thread HTTP pre-fetching
+    - OGC Standards Hardening: QgsDataSourceUri pagination and axis-order compliance for OGC API - Features (OAPIF) and WFS, WMTS TileMatrixSet and WMS 1.3.0 parameter preservation, presigned Cloud-Optimized GeoTIFF (/vsicurl/) detection on STAC, bounded OGC SensorThings API extent/featureLimit, and full OGC GeoPackage 1.4 core table verification
+    1.0.1
+    - Resolved all Bandit security scan findings (strict owner-only file permissions, Qt QDomDocument XML parsing, TLS 1.2+ enforcement, and structured exception diagnostics)
+    - Added native GeoQC Spatial Quality and Topology Suite (5 Indonesian presets, non-destructive safe/coverage/road repair, folder CRS scanner, and HTML reports)
+    - Added CopyAction drag-and-drop from QGIS Layers panel into prompt cursor and activity-only process cards
     1.0.0
-    - Clean-room cross-platform release for Windows, macOS, and Linux (QGIS 3.28-4.99, Qt5 and Qt6)
-    - Multi-provider OpenAI-compatible SSE engine with Image Vision and one-click project Undo Checkpoints
-    - GIS-Smart Connected Folders and auto-discovery governance for all 13 QGIS Browser connection families
-    - Gold-Standard Spatial Harness (Auto-UTM/Equal-Area, Anti-MAUP, ColorBrewer 2.0, Symbolic QA, OGC GeoPackage + SLD + ISO 19157-1)
+    - Clean-room cross-platform release for Windows, macOS, and Linux (QGIS 3.28-4.99, Qt5 and Qt6, zero external pip dependencies)

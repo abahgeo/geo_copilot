@@ -20,11 +20,13 @@ Layout:
 from __future__ import annotations
 
 import base64
+import logging
 import mimetypes
 import os
 import re
-import xml.etree.ElementTree as ET
 from typing import Any
+
+_LOG = logging.getLogger("geo_copilot")
 
 from qgis.PyQt.QtCore import QBuffer, QIODevice, QTimer, Qt
 from qgis.PyQt.QtGui import QGuiApplication, QIcon, QKeyEvent, QKeySequence
@@ -143,9 +145,25 @@ def insert_mention_at_cursor_text(existing_text: str, cursor_pos: int, mention_b
     return new_txt, len(before) + len(inserted)
 
 
+def _walk_qdom_layer_ids(node: Any, ordered_ids: list[str], seen: set[str]) -> None:
+    cur = node.firstChild() if hasattr(node, "firstChild") else None
+    while cur is not None and hasattr(cur, "isNull") and not cur.isNull():
+        if hasattr(cur, "isElement") and cur.isElement():
+            el = cur.toElement()
+            tag = str(el.tagName() or "").split(":", 1)[-1].lower()
+            if tag == "layer-tree-layer":
+                lid = str(el.attribute("id", "") or "").strip()
+                if lid and lid not in seen:
+                    seen.add(lid)
+                    ordered_ids.append(lid)
+            _walk_qdom_layer_ids(el, ordered_ids, seen)
+        cur = cur.nextSibling()
+
+
 def extract_qgis_layer_tree_ids_from_xml(raw_xml: bytes | str) -> list[str]:
     """
-    Extracts ordered QGIS layer IDs from `application/qgis.layertreemodeldata` XML.
+    Extracts ordered QGIS layer IDs from `application/qgis.layertreemodeldata` XML using Qt's
+    safe C++ `QDomDocument` parser (no external DTD/entity expansion) with deterministic regex fallback.
     Traverses both top-level `<layer-tree-layer id="..."/>` nodes and nested children inside
     dragged `<layer-tree-group>` elements in exact Layer Panel order, deduplicating IDs.
     """
@@ -158,16 +176,21 @@ def extract_qgis_layer_tree_ids_from_xml(raw_xml: bytes | str) -> list[str]:
 
     ordered_ids: list[str] = []
     seen: set[str] = set()
+    parsed_via_qdom = False
     try:
-        root = ET.fromstring(xml_text)
-        for elem in root.iter():
-            tag = elem.tag.split("}", 1)[-1].lower()
-            if tag == "layer-tree-layer":
-                lid = str(elem.attrib.get("id") or "").strip()
-                if lid and lid not in seen:
-                    seen.add(lid)
-                    ordered_ids.append(lid)
-    except ET.ParseError:
+        from qgis.PyQt.QtXml import QDomDocument
+
+        doc = QDomDocument()
+        if hasattr(doc, "setContent"):
+            res = doc.setContent(xml_text)
+            ok = res[0] if isinstance(res, tuple) else bool(res)
+            if ok:
+                parsed_via_qdom = True
+                _walk_qdom_layer_ids(doc, ordered_ids, seen)
+    except Exception as exc:
+        _LOG.debug("QDomDocument layer-tree XML fallback: %s", exc)
+
+    if not parsed_via_qdom:
         for m in _XML_LAYER_ID_RE.finditer(xml_text):
             lid = m.group(1).strip()
             if lid and lid not in seen:
@@ -214,7 +237,7 @@ def _layer_obj_to_record(lyr: Any) -> dict[str, Any]:
         elif is_raster_layer(lyr):
             geom_str = "Raster"
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 240)
 
     rec: dict[str, Any] = {
         "id": lid,
@@ -280,7 +303,7 @@ def extract_dropped_project_layers(
                 if ulid and ulid not in layer_ids:
                     layer_ids.append(ulid)
         except Exception:
-            pass
+            logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 306)
 
     all_records: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -342,9 +365,7 @@ class ComposerTextEdit(QPlainTextEdit):
         self._on_paste_image = on_paste_image
         self._on_layer_drop = on_layer_drop
         self._on_drag_hover = on_drag_hover
-        self.setPlaceholderText(
-            "Ask Geo Copilot to analyze layers, run GeoQC, query PostGIS/OGC, or style maps... (@ or drag from Layers)"
-        )
+        self.setPlaceholderText("")
         self.setMinimumHeight(58)
         self.setMaximumHeight(130)
 
@@ -386,7 +407,7 @@ class ComposerTextEdit(QPlainTextEdit):
                 cur = self.cursorForPosition(_drop_event_pos(event))
                 self.setTextCursor(cur)
             except Exception:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 412)
             return
         if md is not None and md.hasText() and not md.hasUrls():
             super().dragMoveEvent(event)
@@ -727,17 +748,6 @@ class GeoCopilotDock(_BaseDockWidget):
             title.setAlignment(align_center)
         h_lay.addWidget(title)
 
-        sub = QLabel(
-            "Spatial Analysis, GeoQC Quality Audit, OGC Geoprocessing & Cartographic Assistant for QGIS.\n"
-            "Drag any layer from the Layers panel into the prompt box, or connect your folders & Browser sources below.",
-            hero,
-        )
-        sub.setProperty("muted", True)
-        sub.setWordWrap(True)
-        if align_center is not None:
-            sub.setAlignment(align_center)
-        h_lay.addWidget(sub)
-
         pills = QHBoxLayout()
         pills.setSpacing(10)
         pills.addStretch(1)
@@ -851,11 +861,81 @@ class GeoCopilotDock(_BaseDockWidget):
         self._stack.setCurrentIndex(1 if has_msg else 0)
 
     def _capture_auto_checkpoint(self, label: str) -> None:
-        self._checkpoints.capture(label)
+        proj = None
+        orig_file = ""
+        captured_orig_file = False
+        try:
+            from qgis.core import QgsProject
+
+            proj = QgsProject.instance()
+            if proj is not None and hasattr(proj, "fileName"):
+                orig_file = str(proj.fileName() or "")
+                captured_orig_file = True
+        except Exception:
+            proj = None
+            orig_file = ""
+            captured_orig_file = False
+
+        try:
+            self._checkpoints.capture(label)
+        except Exception as exc:
+            _LOG.debug("Auto-checkpoint skipped: %s", exc)
+        finally:
+            if proj is not None and captured_orig_file and hasattr(proj, "fileName"):
+                try:
+                    curr_file = str(proj.fileName() or "")
+                    if curr_file != orig_file:
+                        _LOG.warning(
+                            "QgsProject.fileName() mutated during checkpoint capture (%r -> %r); restoring original path.",
+                            orig_file,
+                            curr_file,
+                        )
+                        if hasattr(proj, "setFileName"):
+                            proj.setFileName(orig_file)
+                except Exception as restore_exc:
+                    _LOG.debug("Failed verifying/restoring project fileName: %s", restore_exc)
+
         QTimer.singleShot(0, self.refresh_counts)
 
     def _on_undo_clicked(self) -> None:
+        if hasattr(self, "_session") and self._session is not None and self._session.is_running():
+            lang = str(getattr(self, "_last_prompt_lang", "id") or "id").lower()
+            busy_msg = (
+                "Wait for the active run to finish or click Stop before undoing."
+                if lang.startswith("en")
+                else "Tunggu proses aktif selesai atau klik Stop sebelum melakukan Undo."
+            )
+            self._lbl_status.setText(busy_msg)
+            return
+
         ok, msg = self._checkpoints.restore()
+        if ok:
+            try:
+                if self._iface is not None and hasattr(self._iface, "mapCanvas"):
+                    mc = self._iface.mapCanvas()
+                    if mc is not None:
+                        if hasattr(mc, "refreshAllLayers"):
+                            mc.refreshAllLayers()
+                        elif hasattr(mc, "refresh"):
+                            mc.refresh()
+                if self._iface is not None and hasattr(self._iface, "layerTreeView"):
+                    ltv = self._iface.layerTreeView()
+                    if ltv is not None:
+                        if hasattr(ltv, "refreshLayerSymbology"):
+                            from qgis.core import QgsProject
+
+                            proj = QgsProject.instance()
+                            if proj is not None and hasattr(proj, "mapLayers"):
+                                for lid in list(proj.mapLayers().keys()):
+                                    try:
+                                        ltv.refreshLayerSymbology(lid)
+                                    except Exception:
+                                        pass
+                        if hasattr(ltv, "viewport") and ltv.viewport() is not None:
+                            ltv.viewport().update()
+            except Exception as exc:
+                _LOG.debug("Canvas/layer tree refresh after undo failed: %s", exc)
+
         self.refresh_counts()
         if ok:
             self._lbl_status.setText(msg)
@@ -983,7 +1063,7 @@ class GeoCopilotDock(_BaseDockWidget):
                     with open(p, "r", encoding="utf-8", errors="replace") as fh:
                         item["preview_text"] = fh.read(12000)
                 except Exception:
-                    pass
+                    logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 1009)
             self._attachments.append(item)
         self._render_attachment_chips()
 
@@ -1150,15 +1230,50 @@ class GeoCopilotDock(_BaseDockWidget):
             effort=eff,
         )
 
+    def shutdown_dock(self) -> None:
+        """Disconnects all Qt slots before widget deletion so daemon worker threads never hit freed C++ QObjects."""
+        self._session.shutdown()
+        for sig, slot in (
+            (self._session.status_changed, self._on_status_changed),
+            (self._session.token_received, self._on_token_received),
+            (self._session.streaming_reset_requested, self._on_streaming_reset),
+            (self._session.tool_started, self._on_tool_started),
+            (self._session.tool_finished, self._on_tool_finished),
+            (self._session.approval_needed, self._on_approval_needed),
+            (self._session.question_needed, self._on_question_needed),
+            (self._session.run_completed, self._on_run_completed),
+            (self._session.error_occurred, self._on_error_occurred),
+        ):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                _LOG.debug("Signal disconnect skipped during unload")
+
+        if hasattr(self, "_checkpoints") and self._checkpoints is not None and hasattr(self._checkpoints, "cleanup"):
+            try:
+                self._checkpoints.cleanup()
+            except Exception as exc:
+                _LOG.debug("Checkpoint temp cleanup failed on dock shutdown: %s", exc)
+
     def _wire_session_signals(self) -> None:
         self._session.status_changed.connect(self._on_status_changed)
         self._session.token_received.connect(self._on_token_received)
+        self._session.streaming_reset_requested.connect(self._on_streaming_reset)
         self._session.tool_started.connect(self._on_tool_started)
         self._session.tool_finished.connect(self._on_tool_finished)
         self._session.approval_needed.connect(self._on_approval_needed)
         self._session.question_needed.connect(self._on_question_needed)
         self._session.run_completed.connect(self._on_run_completed)
         self._session.error_occurred.connect(self._on_error_occurred)
+
+    def _on_streaming_reset(self, run_id: str) -> None:
+        card = self._active_assistant_cards.pop(run_id, None)
+        if card is not None:
+            for cards_list in self._stream_cards.values():
+                if card in cards_list:
+                    cards_list.remove(card)
+            card.setVisible(False)
+            card.deleteLater()
 
     def _on_status_changed(self, _run_id: str, status_line: str) -> None:
         self._lbl_status.setText(status_line)
@@ -1225,6 +1340,8 @@ class GeoCopilotDock(_BaseDockWidget):
             s_used = int(st_dict.get("steps_used") or 0)
             s_max = int(st_dict.get("max_steps") or 0)
             self._lbl_status.setText(f"Batas {s_used}/{s_max} step tercapai — klik chip untuk lanjut")
+        elif status == "incomplete":
+            self._lbl_status.setText("Belum selesai — eksekusi tool belum terverifikasi")
         else:
             self._lbl_status.setText(f"Stopped ({status})")
         self.refresh_counts()

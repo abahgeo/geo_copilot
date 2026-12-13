@@ -16,13 +16,15 @@ to senior GIS analyst & cartographer precision via five deterministic engines:
 
 from __future__ import annotations
 
+import logging
+
 import json
 import math
 import os
 import re
 from typing import Any
 
-from .compat import clean_attr_value, is_raster_layer, is_vector_layer, make_coord_transform
+from .compat import build_no_geom_request, clean_attr_value, fast_feature_count, is_raster_layer, is_vector_layer, make_coord_transform
 from .settings import SettingsStore
 
 
@@ -446,8 +448,8 @@ def inspect_cartographic_state() -> dict[str, Any]:
 
             if is_vector_layer(lyr):
                 gt = QgsWkbTypes.geometryDisplayString(lyr.geometryType())
-                fc = int(lyr.featureCount())
-                order_rows.append({"order": idx + 1, "name": lname, "type": gt, "features": fc, "crs": lyr.crs().authid()})
+                fc = fast_feature_count(lyr)
+                order_rows.append({"order": idx + 1, "name": lname, "type": gt, "features": fc if fc is not None else "remote_stream", "crs": lyr.crs().authid()})
 
                 if gt in ("Point", "Line") and seen_opaque_cover:
                     issues.append(f"OCCLUSION: {gt} layer '{lname}' (#{idx+1}) sits beneath {seen_opaque_cover}.")
@@ -459,19 +461,22 @@ def inspect_cartographic_state() -> dict[str, Any]:
                     issues.append(f"EMPTY_LAYER: Visible layer '{lname}' has 0 features.")
 
                 rend = lyr.renderer()
-                if rend is not None and rend.type() == "graduatedSymbol" and 0 < fc <= 25000:
+                if rend is not None and rend.type() == "graduatedSymbol" and fc is not None and 0 < fc <= 25000:
                     ranges = list(rend.ranges() or [])
                     attr = rend.classAttribute()
-                    if len(ranges) >= 3 and attr and lyr.fields().indexFromName(attr) >= 0:
+                    attr_idx = lyr.fields().indexFromName(attr) if (attr and hasattr(lyr, "fields")) else -1
+                    if len(ranges) >= 3 and attr_idx >= 0:
                         counts = [0] * len(ranges)
                         sampled = 0
-                        for feat in lyr.getFeatures():
-                            v = clean_attr_value(feat[attr])
+                        req_qa = build_no_geom_request([attr_idx], limit=1500)
+                        for feat in lyr.getFeatures(req_qa):
+                            v = clean_attr_value(feat[attr_idx])
                             if v is None:
                                 continue
                             try:
                                 fv = float(v)
                             except (TypeError, ValueError):
+                                logging.getLogger("geo_copilot").debug("Skipped item on fallback in %s:%d", __name__, 475)
                                 continue
                             sampled += 1
                             for ri, rng in enumerate(ranges):
@@ -503,7 +508,7 @@ def inspect_cartographic_state() -> dict[str, Any]:
                         if missing_halo:
                             issues.append(f"LABEL_CONTRAST: Labels on '{lname}' over raster lack halo buffer.")
                     except Exception:
-                        pass
+                        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 506)
 
         if not issues and vis_nodes:
             passed.append(f"Z-order ({len(vis_nodes)} visible layers), class balance, and label halo pass cartographic QA.")
@@ -522,6 +527,7 @@ _DIGEST_TOOLS = frozenset({
     "run_processing", "add_data", "workspace_load_to_canvas", "workspace_export_to_folder",
     "connection_load_to_canvas", "connection_query_or_write", "set_layer_style", "set_layer_labels",
     "prepare_clean_layer", "spatial_aggregate_smart", "apply_cartographic_theme", "export_ogc_geopackage_bundle",
+    "execute_pyqgis_code",
 })
 
 
@@ -539,10 +545,11 @@ def build_post_execution_digest(tool_name: str, args: dict[str, Any], result: An
             digest["layer"] = lyr.name()
             digest["crs"] = lyr.crs().authid() if lyr.crs().isValid() else "INVALID_CRS"
             if hasattr(lyr, "featureCount"):
-                fc = int(lyr.featureCount())
-                digest["features"] = fc
-                if fc == 0:
-                    digest["warning"] = "OUTPUT_IS_EMPTY (0 features) — verify filter, CRS, or spatial overlap."
+                fc = fast_feature_count(lyr)
+                if fc is not None:
+                    digest["features"] = fc
+                    if fc == 0:
+                        digest["warning"] = "OUTPUT_IS_EMPTY (0 features) — verify filter, CRS, or spatial overlap."
             wb = layer_wgs84_bounds(lyr)
             if wb is not None:
                 digest["bbox_wgs84"] = [round(x, 4) for x in wb]
@@ -573,7 +580,7 @@ class EpisodicSpatialMemory:
             if fn:
                 return os.path.normcase(os.path.normpath(fn))
         except Exception:
-            pass
+            logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 576)
         return "__active_workspace__"
 
     def _load(self) -> dict[str, list[str]]:

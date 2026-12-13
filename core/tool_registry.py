@@ -106,7 +106,7 @@ def sanitize_schema(schema: dict[str, Any], provider_kind: str = "custom") -> di
     for k, v in schema.items():
         if k not in _ALLOWED_SCHEMA_KEYS:
             continue
-        if provider_kind == "gemini" and k in ("additionalProperties", "default"):
+        if provider_kind in ("gemini", "custom", "local") and k in ("additionalProperties", "default"):
             continue
         if k == "properties" and isinstance(v, dict):
             cleaned[k] = {pk: sanitize_schema(pv, provider_kind) for pk, pv in v.items() if isinstance(pv, dict)}

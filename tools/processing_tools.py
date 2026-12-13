@@ -5,9 +5,11 @@ QGIS Processing Framework Bridge (`native:`, `qgis:`, `gdal:`, `grass:`, `saga:`
 
 from __future__ import annotations
 
+import logging
+
 from typing import Any
 
-from ..core.compat import add_layer_cartographic
+from ..core.compat import add_layer_cartographic, fast_feature_count, run_processing_safe
 from ..core.spatial_harness import resolve_qgis_layer
 from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
 
@@ -62,7 +64,7 @@ def _get_algorithm_help(args: dict[str, Any]) -> dict[str, Any]:
                 if opts:
                     row["enum_options"] = [{"index": i, "label": str(o)} for i, o in enumerate(opts)]
             except Exception:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 65)
         params_out.append(row)
 
     outputs_out = [{"name": o.name(), "description": o.description(), "type": o.type()} for o in alg.outputDefinitions()]
@@ -77,13 +79,13 @@ def _get_algorithm_help(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_processing(args: dict[str, Any]) -> dict[str, Any]:
-    import processing
     from qgis.core import QgsMapLayer, QgsProject, QgsRasterLayer, QgsVectorLayer
 
     aid = str(args.get("algorithm") or args.get("algorithm_id") or "").strip()
     raw_params = dict(args.get("parameters") or {})
     add_to_project = bool(args.get("add_to_project", True))
     output_name = str(args.get("output_name") or "").strip()
+    proj = QgsProject.instance()
 
     # Resolve layer name references in parameters cleanly
     resolved_params: dict[str, Any] = {}
@@ -100,7 +102,7 @@ def _run_processing(args: dict[str, Any]) -> dict[str, Any]:
         resolved_params["OUTPUT"] = "TEMPORARY_OUTPUT"
 
     try:
-        res = processing.run(aid, resolved_params)
+        res = run_processing_safe(aid, resolved_params, project=proj)
     except Exception as exc:
         return tool_error(
             f"Processing `{aid}` failed: {exc}",
@@ -108,7 +110,6 @@ def _run_processing(args: dict[str, Any]) -> dict[str, Any]:
             suggestion=f"Call `get_algorithm_help(algorithm='{aid}')` to verify parameter names, CRS, and enum indices.",
         )
 
-    proj = QgsProject.instance()
     added_layers: list[dict[str, Any]] = []
     clean_outputs: dict[str, Any] = {}
 
@@ -122,7 +123,7 @@ def _run_processing(args: dict[str, Any]) -> dict[str, Any]:
                 "name": out_v.name(),
                 "id": out_v.id(),
                 "crs": out_v.crs().authid(),
-                "features": int(out_v.featureCount()) if hasattr(out_v, "featureCount") else None,
+                "features": fast_feature_count(out_v),
             })
             clean_outputs[out_k] = out_v.name()
         elif isinstance(out_v, str) and add_to_project and out_k == "OUTPUT":
@@ -135,7 +136,7 @@ def _run_processing(args: dict[str, Any]) -> dict[str, Any]:
                     "name": lyr_loaded.name(),
                     "id": lyr_loaded.id(),
                     "crs": lyr_loaded.crs().authid(),
-                    "features": int(lyr_loaded.featureCount()) if hasattr(lyr_loaded, "featureCount") else None,
+                    "features": fast_feature_count(lyr_loaded),
                 })
             clean_outputs[out_k] = out_v
         else:

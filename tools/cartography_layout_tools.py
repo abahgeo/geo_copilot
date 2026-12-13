@@ -12,7 +12,7 @@ from typing import Any
 from qgis.PyQt.QtCore import QBuffer, QIODevice, QSize
 from qgis.PyQt.QtGui import QColor, QImage
 
-from ..core.compat import add_layer_cartographic, detach_locked_canvas_layers, qgis_layout_mm_unit, qt_enum, reattach_canvas_layers
+from ..core.compat import add_layer_cartographic, qgis_layout_mm_unit, qt_enum, stop_and_wait_canvas_rendering
 from ..core.connected_folders import resolve_in_connected_folders
 from ..core.spatial_harness import resolve_qgis_layer
 from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
@@ -88,9 +88,11 @@ def _qimage_to_base64_png(image: QImage) -> str:
 
 
 def _render_map(args: dict[str, Any]) -> dict[str, Any]:
+    import qgis.core as _qcore
     import qgis.utils
-    from qgis.core import QgsLayoutExporter, QgsMapRendererParallelJob, QgsMapSettings, QgsProject
+    from qgis.core import QgsLayoutExporter, QgsMapSettings, QgsProject
 
+    stop_and_wait_canvas_rendering()
     proj = QgsProject.instance()
     layout_name = str(args.get("layout_name") or "").strip()
     width = max(320, min(2048, int(args.get("width") or 1024)))
@@ -126,7 +128,8 @@ def _render_map(args: dict[str, Any]) -> dict[str, Any]:
             ms.setExtent(vis_layers[0].extent())
     ms.setOutputSize(QSize(width, height))
 
-    job = QgsMapRendererParallelJob(ms)
+    seq_cls = getattr(_qcore, "QgsMapRendererSequentialJob", None) or getattr(_qcore, "QgsMapRendererParallelJob")
+    job = seq_cls(ms)
     job.start()
     job.waitForFinished()
     img = job.renderedImage()
@@ -162,9 +165,22 @@ def _create_print_layout(args: dict[str, Any]) -> dict[str, Any]:
     proj = QgsProject.instance()
     mgr = proj.layoutManager()
     name = str(args.get("name") or "Geo Copilot Map").strip()
+    iface_chk = getattr(qgis.utils, "iface", None)
     existing = mgr.layoutByName(name)
     if existing is not None:
-        mgr.removeLayout(existing)
+        is_open_in_designer = False
+        if iface_chk is not None and hasattr(iface_chk, "openLayoutDesigners"):
+            is_open_in_designer = any(
+                getattr(d, "layout", lambda: None)() == existing
+                for d in (iface_chk.openLayoutDesigners() or [])
+            )
+        if is_open_in_designer:
+            suffix = 2
+            while mgr.layoutByName(f"{name} ({suffix})") is not None:
+                suffix += 1
+            name = f"{name} ({suffix})"
+        else:
+            mgr.removeLayout(existing)
 
     layout = QgsPrintLayout(proj)
     layout.initializeDefaults()

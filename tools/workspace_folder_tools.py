@@ -6,12 +6,16 @@ GIS-Smart Connected Folder Workspace Tools (Clean-Room, Windows NTFS & Cross-Dri
 from __future__ import annotations
 
 import fnmatch
+import logging
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import zipfile
 from typing import Any
+
+_LOG = logging.getLogger("geo_copilot")
 
 from ..core.compat import (
     add_layer_cartographic,
@@ -21,6 +25,7 @@ from ..core.compat import (
     release_qgis_handle,
     safe_relpath,
     sanitize_windows_filename,
+    sync_canvas_after_layer_load,
     to_gdal_vsi_path,
     to_sqlite_ro_uri,
 )
@@ -43,9 +48,9 @@ def _delete_dir_tree(dir_path: str) -> None:
         for fn in fns:
             fp = os.path.join(dp, fn)
             try:
-                os.chmod(fp, 0o666)
-            except OSError:
-                pass
+                os.chmod(fp, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError as exc:
+                _LOG.debug("chmod owner-rw skipped before unlink: %s", exc)
             os.unlink(fp)
         for dn in dns:
             os.rmdir(os.path.join(dp, dn))
@@ -65,7 +70,7 @@ def _peek_gpkg_sublayers(gpkg_path: str) -> list[dict[str, Any]]:
         finally:
             conn.close()
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 72)
     return out
 
 
@@ -78,7 +83,7 @@ def _peek_zip_gis_members(zip_path: str) -> list[str]:
                 if ext in (".shp", ".gpkg", ".geojson", ".fgb", ".kml", ".tif", ".tiff"):
                     members.append(name)
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 85)
     return members[:30]
 
 
@@ -270,6 +275,7 @@ def _search_text(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any
                             if len(hits) >= 60:
                                 break
             except OSError:
+                logging.getLogger("geo_copilot").debug("Skipped item on fallback in %s:%d", __name__, 277)
                 continue
     return {"query": query, "matches_count": len(hits), "matches": hits}
 
@@ -442,7 +448,7 @@ def _load_to_canvas(args: dict[str, Any], settings: SettingsStore) -> dict[str, 
             try:
                 total_raster_bytes += os.path.getsize(fpath)
             except OSError:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 449)
             candidates.append((fpath, stem, grp_parts, True))
 
     top_grp = str(args.get("root_group_name") or "").strip()
@@ -481,19 +487,22 @@ def _load_to_canvas(args: dict[str, Any], settings: SettingsStore) -> dict[str, 
             node.setItemVisibilityChecked(False)
         loaded.append({"name": lyr.name(), "id": lyr.id(), "crs": lyr.crs().authid(), "group": "/".join(g_parts)})
 
-    if loaded and bool(args.get("zoom_to_loaded", True)):
-        iface = getattr(qgis.utils, "iface", None)
-        if iface is not None and iface.mapCanvas() is not None:
-            first_lyr = proj.mapLayer(loaded[0]["id"])
-            if first_lyr is not None:
-                iface.mapCanvas().setExtent(first_lyr.extent())
-                iface.mapCanvas().refresh()
+    canvas_sync = {"refreshed": False, "zoomed": False}
+    if loaded:
+        first_lyr = proj.mapLayer(loaded[0]["id"])
+        if first_lyr is not None:
+            canvas_sync = sync_canvas_after_layer_load(
+                first_lyr,
+                zoom_if_needed=True,
+                force_zoom=bool(args.get("zoom_to_loaded", True)),
+            )
 
     return {
         "status": "ok",
         "loaded_count": len(loaded),
         "visibility_paused_for_performance": pause_vis,
         "layers": loaded,
+        "canvas_sync": canvas_sync,
     }
 
 
@@ -533,7 +542,7 @@ def _export_to_folder(args: dict[str, Any], settings: SettingsStore) -> dict[str
             try:
                 os.remove(out_path)
             except OSError:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 540)
 
         for idx, lyr in enumerate(layers):
             if not is_vector_layer(lyr):

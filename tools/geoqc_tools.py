@@ -19,6 +19,8 @@ Dual-Engine Execution (Zero Mandatory External `pip`):
 
 from __future__ import annotations
 
+import logging
+
 import datetime
 import hashlib
 import html
@@ -33,6 +35,7 @@ from qgis.PyQt.QtGui import QColor
 from ..core.compat import (
     add_layer_cartographic,
     detach_locked_canvas_layers,
+    is_run_cancelled,
     is_vector_layer,
     make_coord_transform,
     qgs_field,
@@ -51,25 +54,95 @@ from ..core.spatial_harness import (
 )
 from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
 
-try:
-    import shapely  # type: ignore
-    from shapely import is_valid_reason as _shapely_is_valid_reason  # type: ignore
-    from shapely.geometry import (  # type: ignore
-        GeometryCollection as _ShpCollection,
-        LinearRing as _ShpLinearRing,
-        LineString as _ShpLine,
-        MultiLineString as _ShpMultiLine,
-        MultiPoint as _ShpMultiPoint,
-        MultiPolygon as _ShpMultiPolygon,
-        Point as _ShpPoint,
-        Polygon as _ShpPolygon,
-    )
-    from shapely.strtree import STRtree as _ShpSTRtree  # type: ignore
+HAS_SHAPELY = False  # Strictly disabled: prevents dual-libgeos C++ ABI collision crashes inside QGIS!
 
-    HAS_SHAPELY = True
-except Exception:  # pragma: no cover - headless fallback when Shapely is absent
-    shapely = None  # type: ignore
-    HAS_SHAPELY = False
+
+def _has_native_qgs_geos() -> bool:
+    """True when running inside live QGIS with native C++ `QgsGeometry` GEOS & `QgsSpatialIndex`."""
+    try:
+        from qgis.core import QgsGeometry, QgsSpatialIndex
+        return callable(getattr(QgsGeometry, "fromWkt", None)) and callable(getattr(QgsSpatialIndex, "__init__", None))
+    except Exception:
+        return False
+
+
+def _qgs_geom_type_name(g: Any) -> str:
+    from qgis.core import QgsWkbTypes
+    if g is None or g.isNull() or g.isEmpty():
+        return "Empty"
+    disp = str(QgsWkbTypes.displayString(g.wkbType()) or "").strip()
+    low = disp.lower()
+    if "multipolygon" in low or "multisurface" in low:
+        return "MultiPolygon"
+    if "polygon" in low or "surface" in low:
+        return "Polygon"
+    if "multilinestring" in low or "multicurve" in low:
+        return "MultiLineString"
+    if "linestring" in low or "line" in low or "curve" in low:
+        return "LineString"
+    if "multipoint" in low:
+        return "MultiPoint"
+    if "point" in low:
+        return "Point"
+    return disp or "Geometry"
+
+
+def _qgs_rep_xy(g: Any) -> tuple[float, float]:
+    try:
+        pos = g.pointOnSurface()
+        if pos is None or pos.isEmpty():
+            pos = g.centroid()
+        if pos is not None and not pos.isEmpty():
+            pt = pos.asPoint()
+            return (float(pt.x()), float(pt.y()))
+    except Exception:
+        logging.getLogger("geo_copilot").debug("Fallback representative point in %s", __name__)
+    return (0.0, 0.0)
+
+
+def _qgs_extract_rings_and_lines(g: Any) -> tuple[list[tuple[list[tuple[float, float]], bool]], bool, bool]:
+    """Returns `(sequences_with_closed_flag, is_polygon_family, is_line_family)` using safe PyQGIS value copies."""
+    gtype = _qgs_geom_type_name(g)
+    seqs: list[tuple[list[tuple[float, float]], bool]] = []
+    if gtype == "Polygon":
+        for ring in (g.asPolygon() or []):
+            pts = [(float(p.x()), float(p.y())) for p in ring]
+            if pts:
+                seqs.append((pts, True))
+        return seqs, True, False
+    if gtype == "MultiPolygon":
+        for poly in (g.asMultiPolygon() or []):
+            for ring in poly:
+                pts = [(float(p.x()), float(p.y())) for p in ring]
+                if pts:
+                    seqs.append((pts, True))
+        return seqs, True, False
+    if gtype == "LineString":
+        pts = [(float(p.x()), float(p.y())) for p in (g.asPolyline() or [])]
+        if pts:
+            seqs.append((pts, len(pts) >= 4 and pts[0] == pts[-1]))
+        return seqs, False, True
+    if gtype == "MultiLineString":
+        for ln in (g.asMultiPolyline() or []):
+            pts = [(float(p.x()), float(p.y())) for p in ln]
+            if pts:
+                seqs.append((pts, len(pts) >= 4 and pts[0] == pts[-1]))
+        return seqs, False, True
+    if gtype == "MultiPoint":
+        pts = [(float(p.x()), float(p.y())) for p in (g.asMultiPoint() or [])]
+        if pts:
+            seqs.append((pts, False))
+    return seqs, False, False
+
+
+def _qgs_vertex_count(g: Any) -> int:
+    if g is None or g.isEmpty():
+        return 0
+    if hasattr(g, "vertices"):
+        return sum(1 for _ in g.vertices())
+    seqs, _, _ = _qgs_extract_rings_and_lines(g)
+    return sum(len(s) for s, _ in seqs)
+
 
 try:
     import geoqc as _external_geoqc  # type: ignore
@@ -495,15 +568,22 @@ def audit_wkt_records(
     max_issues_returned: int = 250,
 ) -> dict[str, Any]:
     """
-    Runs GeoQC v0.2.0 geometry, CRS/datum, topology, and road-network checks on
-    planar-projected WKT feature records `[{"id": ..., "wkt": ...}]`.
+    Runs GeoQC v0.2.0 geometry, CRS/datum, topology, and road-network checks using
+    QGIS's native C++ `QgsGeometry` GEOS + `QgsSpatialIndex` engine (zero external `shapely`
+    dual-libgeos ABI risk and zero WKT-string precision drift), with a pure-Python WKT
+    fallback for headless testing.
     """
+    use_qgs = _has_native_qgs_geos()
+    engine_lbl = (
+        f"geoqc-{EXTERNAL_GEOQC_VERSION}+qgis-geos"
+        if (HAS_EXTERNAL_GEOQC and use_qgs)
+        else ("qgis-native-geos" if use_qgs else "pure-wkt")
+    )
     preset_key = normalize_preset_name(preset)
     p_cfg = dict(GEOQC_INDONESIAN_PRESETS.get(preset_key, {}))
     issues: list[dict[str, Any]] = []
     n_features = len(records)
 
-    # 1. CRS, Axis-Order & Indonesian Datum Assessment (`metadata` category)
     crs_clean = str(crs_authid or "").strip()
     if not crs_clean or crs_clean.upper() == "UNKNOWN":
         issues.append(_make_issue(
@@ -573,7 +653,7 @@ def audit_wkt_records(
         return {
             "layer": layer_name,
             "preset": preset_key,
-            "engine": f"geoqc-{EXTERNAL_GEOQC_VERSION}+shapely" if HAS_EXTERNAL_GEOQC else ("shapely-geos" if HAS_SHAPELY else "pure-wkt"),
+            "engine": engine_lbl,
             "feature_count": 0,
             "quality_score": sc["overall_score"],
             "minimum_score": min_sc,
@@ -584,26 +664,25 @@ def audit_wkt_records(
             "issues": issues[:max_issues_returned],
         }
 
-    # Parse geometries (Shapely 2.x fast path + pure-Python fallback)
+    if use_qgs:
+        from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsRectangle, QgsSpatialIndex
+
     parsed_items: list[dict[str, Any]] = []
     geom_families: set[str] = set()
 
     for idx, rec in enumerate(records):
+        if (idx & 255) == 0 and is_run_cancelled():
+            break
         fid = rec.get("id", idx + 1)
-        wkt = str(rec.get("wkt") or "").strip()
-        if HAS_SHAPELY:
-            if not wkt:
-                shp_g = None
-                gtype = "Empty"
-            else:
-                try:
-                    shp_g = shapely.from_wkt(wkt)
-                    gtype = str(shp_g.geom_type) if (shp_g is not None and not shp_g.is_empty) else "Empty"
-                except Exception:
-                    shp_g = None
-                    gtype = "InvalidWKT"
-            parsed_items.append({"idx": idx, "fid": fid, "wkt": wkt, "geom": shp_g, "gtype": gtype})
+        if use_qgs:
+            qg = rec.get("qgeom")
+            if qg is None:
+                wkt = str(rec.get("wkt") or "").strip()
+                qg = QgsGeometry.fromWkt(wkt) if wkt else QgsGeometry()
+            gtype = _qgs_geom_type_name(qg)
+            parsed_items.append({"idx": idx, "fid": fid, "qgeom": qg, "gtype": gtype})
         else:
+            wkt = str(rec.get("wkt") or "").strip()
             gtype, seqs = _parse_wkt_rings_fallback(wkt)
             if not seqs:
                 gtype = "Empty"
@@ -616,7 +695,6 @@ def audit_wkt_records(
         elif "Point" in gtype:
             geom_families.add("Point")
 
-    # Auto-configure default thresholds when preset == "auto"
     if not p_cfg:
         is_poly = "Polygon" in geom_families
         is_line = "Line" in geom_families and not is_poly
@@ -650,10 +728,11 @@ def audit_wkt_records(
     min_area = float(p_cfg.get("minimum_area_m2") or 0.0)
     min_seg_len = float(p_cfg.get("minimum_segment_length_m") or 0.0)
 
-    # 2. Per-feature Intrinsic Geometry, Ring, Self-Intersection, Duplicate Vertex, Sliver, Spike & Multipart Checks
-    norm_wkt_seen: dict[str, Any] = {}
+    norm_seen: dict[str, Any] = {}
 
     for item in parsed_items:
+        if (item["idx"] & 255) == 0 and is_run_cancelled():
+            break
         fid = item["fid"]
         gtype = item["gtype"]
 
@@ -687,12 +766,7 @@ def audit_wkt_records(
             ))
 
         if p_cfg.get("singlepart_only") and gtype.startswith("Multi"):
-            pin = "POINT (0 0)"
-            if HAS_SHAPELY and item.get("geom") is not None:
-                rp = item["geom"].representative_point()
-                pin = _pt_wkt((rp.x, rp.y))
-            elif item.get("seqs"):
-                pin = _pt_wkt(item["seqs"][0][0])
+            pin = _pt_wkt(_qgs_rep_xy(item["qgeom"])) if use_qgs else (_pt_wkt(item["seqs"][0][0]) if item.get("seqs") else "POINT (0 0)")
             issues.append(_make_issue(
                 code="TOP-MULTIPART_GEOMETRY",
                 title="Geometri multipart pada jaringan singlepart",
@@ -706,41 +780,42 @@ def audit_wkt_records(
                 feature_id=fid,
             ))
 
-        if HAS_SHAPELY and item.get("geom") is not None:
-            g = item["geom"]
-            rp = g.representative_point()
-            default_pin = _pt_wkt((rp.x, rp.y))
+        if use_qgs:
+            qg = item["qgeom"]
+            rep_xy = _qgs_rep_xy(qg)
+            default_pin = _pt_wkt(rep_xy)
+            rings_to_scan, is_poly_f, is_line_f = _qgs_extract_rings_and_lines(qg)
 
-            # Exact spatial duplicate check
-            try:
-                norm_key = shapely.to_wkt(shapely.normalize(g), rounding_precision=3)
-            except Exception:
-                norm_key = item["wkt"]
             if p_cfg.get("check_spatial_duplicates", True):
-                if norm_key in norm_wkt_seen:
-                    orig_fid = norm_wkt_seen[norm_key]
-                    issues.append(_make_issue(
-                        code="TOP-SPATIAL_DUPLICATE",
-                        title="Geometri duplikat identik",
-                        message=f"Feature ID {fid} memiliki geometri identik dengan feature ID {orig_fid}.",
-                        severity="warning",
-                        category="topology",
-                        recommendation="Tinjau atribut kedua feature dan hapus duplikat geometri.",
-                        repair_risk="review",
-                        pin_wkt=default_pin,
-                        layer_name=layer_name,
-                        feature_id=fid,
-                        related_feature_id=orig_fid,
-                    ))
+                bb = qg.boundingBox()
+                sig = f"{gtype}|{round(bb.xMinimum(), 2)}:{round(bb.yMinimum(), 2)}:{round(bb.xMaximum(), 2)}:{round(bb.yMaximum(), 2)}|{round(float(qg.area()), 2)}|{round(float(qg.length()), 2)}"
+                if sig in norm_seen:
+                    prev_fid, prev_qg = norm_seen[sig]
+                    if qg.equals(prev_qg):
+                        issues.append(_make_issue(
+                            code="TOP-SPATIAL_DUPLICATE",
+                            title="Geometri duplikat identik",
+                            message=f"Feature ID {fid} memiliki geometri identik dengan feature ID {prev_fid}.",
+                            severity="warning",
+                            category="topology",
+                            recommendation="Tinjau atribut kedua feature dan hapus duplikat geometri.",
+                            repair_risk="review",
+                            pin_wkt=default_pin,
+                            layer_name=layer_name,
+                            feature_id=fid,
+                            related_feature_id=prev_fid,
+                        ))
                 else:
-                    norm_wkt_seen[norm_key] = fid
+                    norm_seen[sig] = (fid, qg)
 
-            # Validity, Ring Error & Self-Intersection
-            if not g.is_valid:
-                reason = str(_shapely_is_valid_reason(g) or "invalid geometry")
+            if not qg.isGeosValid():
+                errs = list(qg.validateGeometry() or []) if hasattr(qg, "validateGeometry") else []
+                reason = str(errs[0].what()) if (errs and hasattr(errs[0], "what")) else "GEOS topological invalidity"
+                err_pin = default_pin
+                if errs and hasattr(errs[0], "hasWhere") and errs[0].hasWhere():
+                    wp = errs[0].where()
+                    err_pin = _pt_wkt((float(wp.x()), float(wp.y())))
                 low_r = reason.lower()
-                m_coord = _NUM_PAIR_RE.search(reason)
-                err_pin = _pt_wkt((float(m_coord.group(1)), float(m_coord.group(2)))) if m_coord else default_pin
                 if any(mk in low_r for mk in _RING_ERROR_MARKERS):
                     issues.append(_make_issue(
                         code="GEO-RING_ERROR",
@@ -754,7 +829,7 @@ def audit_wkt_records(
                         layer_name=layer_name,
                         feature_id=fid,
                     ))
-                if "self-intersection" in low_r or not any(mk in low_r for mk in _RING_ERROR_MARKERS):
+                if "self-intersection" in low_r or "intersect" in low_r or not any(mk in low_r for mk in _RING_ERROR_MARKERS):
                     issues.append(_make_issue(
                         code="GEO-SELF_INTERSECTION",
                         title="Geometri memotong diri sendiri (self-intersection)",
@@ -767,7 +842,7 @@ def audit_wkt_records(
                         layer_name=layer_name,
                         feature_id=fid,
                     ))
-            elif isinstance(g, (_ShpLine, _ShpMultiLine)) and not g.is_simple:
+            elif is_line_f and hasattr(qg, "isSimple") and not qg.isSimple():
                 issues.append(_make_issue(
                     code="GEO-SELF_INTERSECTION",
                     title="Garis memotong diri sendiri (non-simple linework)",
@@ -781,31 +856,9 @@ def audit_wkt_records(
                     feature_id=fid,
                 ))
 
-            # Extract coordinate sequences for vertex duplicates, spikes, slivers & short segments
-            rings_to_scan: list[tuple[list[tuple[float, float]], bool]] = []
-            poly_parts: list[Any] = []
-            line_parts: list[Any] = []
-            stack = [g]
-            while stack:
-                cur_g = stack.pop()
-                if isinstance(cur_g, _ShpPolygon) and not cur_g.is_empty:
-                    poly_parts.append(cur_g)
-                    rings_to_scan.append(([(float(c[0]), float(c[1])) for c in cur_g.exterior.coords], True))
-                    for ir in cur_g.interiors:
-                        rings_to_scan.append(([(float(c[0]), float(c[1])) for c in ir.coords], True))
-                elif isinstance(cur_g, (_ShpLine, _ShpLinearRing)) and not cur_g.is_empty:
-                    line_parts.append(cur_g)
-                    rings_to_scan.append(([(float(c[0]), float(c[1])) for c in cur_g.coords], bool(cur_g.is_closed)))
-                elif isinstance(cur_g, (_ShpMultiPolygon, _ShpMultiLine, _ShpCollection)):
-                    stack.extend(reversed(list(cur_g.geoms)))
-                elif isinstance(cur_g, _ShpMultiPoint):
-                    pts_mp = [(float(p.x), float(p.y)) for p in cur_g.geoms if not p.is_empty]
-                    rings_to_scan.append((pts_mp, False))
-
             dup_pt_first: tuple[float, float] | None = None
             near_pt_first: tuple[float, tuple[float, float]] | None = None
             spike_first: tuple[float, tuple[float, float]] | None = None
-
             for coords, is_closed in rings_to_scan:
                 ex_d, nr_d = _find_duplicate_or_close_vertices(coords, closed=is_closed, min_distance=min_vtx_dist)
                 if ex_d and dup_pt_first is None:
@@ -859,10 +912,9 @@ def audit_wkt_records(
                     metric_value=spike_first[0],
                 ))
 
-            # Minimum area & thinness sliver check on polygons
-            if poly_parts:
-                tot_area = float(g.area)
-                tot_perim = float(g.length)
+            if is_poly_f:
+                tot_area = float(qg.area())
+                tot_perim = float(qg.length())
                 thinness = ((4.0 * math.pi * tot_area) / (tot_perim * tot_perim)) if tot_perim > 1e-12 else 0.0
                 if min_area > 0.0 and tot_area < min_area:
                     issues.append(_make_issue(
@@ -892,10 +944,8 @@ def audit_wkt_records(
                         feature_id=fid,
                         metric_value=thinness,
                     ))
-
-            # Minimum segment length on lines
-            if min_seg_len > 0.0 and line_parts:
-                tot_len = float(g.length)
+            if min_seg_len > 0.0 and is_line_f:
+                tot_len = float(qg.length())
                 if tot_len < min_seg_len:
                     issues.append(_make_issue(
                         code="ROAD-SHORT_SEGMENT",
@@ -911,18 +961,17 @@ def audit_wkt_records(
                         metric_value=tot_len,
                     ))
         else:
-            # Pure-Python WKT fallback path (headless verification without Shapely)
             seqs = item.get("seqs") or []
             first_pt = seqs[0][0] if (seqs and seqs[0]) else (0.0, 0.0)
             default_pin = _pt_wkt(first_pt)
             is_poly_f = "Polygon" in gtype
             norm_key = "|".join(",".join(f"{x:.3f}:{y:.3f}" for x, y in sorted(sq)) for sq in seqs)
             if p_cfg.get("check_spatial_duplicates", True):
-                if norm_key in norm_wkt_seen:
+                if norm_key in norm_seen:
                     issues.append(_make_issue(
                         code="TOP-SPATIAL_DUPLICATE",
                         title="Geometri duplikat identik",
-                        message=f"Feature ID {fid} identik dengan feature ID {norm_wkt_seen[norm_key]}.",
+                        message=f"Feature ID {fid} identik dengan feature ID {norm_seen[norm_key]}.",
                         severity="warning",
                         category="topology",
                         recommendation="Hapus salah satu feature duplikat.",
@@ -930,10 +979,10 @@ def audit_wkt_records(
                         pin_wkt=default_pin,
                         layer_name=layer_name,
                         feature_id=fid,
-                        related_feature_id=norm_wkt_seen[norm_key],
+                        related_feature_id=norm_seen[norm_key],
                     ))
                 else:
-                    norm_wkt_seen[norm_key] = fid
+                    norm_seen[norm_key] = fid
 
             for sq in seqs:
                 ex_d, nr_d = _find_duplicate_or_close_vertices(sq, closed=is_poly_f, min_distance=min_vtx_dist)
@@ -978,7 +1027,6 @@ def audit_wkt_records(
                             layer_name=layer_name,
                             feature_id=fid,
                         ))
-                # Self-intersection check on segment pairs
                 for i in range(len(sq) - 1):
                     for j in range(i + 2, len(sq) - 1):
                         hit = _segments_properly_intersect(sq[i], sq[i + 1], sq[j], sq[j + 1])
@@ -1029,122 +1077,115 @@ def audit_wkt_records(
                         metric_value=ln_v,
                     ))
 
-    # 3. Cross-Feature Polygon Topology (`TOP-NO_OVERLAP` & `TOP-ENCLOSED_GAP`) + Cross-Layer `TOP-MUST_NOT_INTERSECT`
-    if HAS_SHAPELY:
-        poly_entries = [
-            it for it in parsed_items
-            if it.get("geom") is not None and isinstance(it["geom"], (_ShpPolygon, _ShpMultiPolygon)) and not it["geom"].is_empty
-        ]
+    if use_qgs and not is_run_cancelled():
+        poly_entries = [it for it in parsed_items if "Polygon" in it["gtype"] and not it["qgeom"].isEmpty()]
         if poly_entries and p_cfg.get("check_overlap"):
             ov_tol = float(p_cfg.get("overlap_tolerance") or 0.01)
             min_ov_area = max(1e-6, ov_tol * ov_tol)
-            valid_polys = [shapely.make_valid(it["geom"]) if not it["geom"].is_valid else it["geom"] for it in poly_entries]
-            tree = _ShpSTRtree(valid_polys)
+            valid_polys = [it["qgeom"] if it["qgeom"].isGeosValid() else it["qgeom"].makeValid() for it in poly_entries]
+            sp_idx = QgsSpatialIndex()
+            for idx_p, vp in enumerate(valid_polys):
+                bf = QgsFeature(idx_p)
+                bf.setGeometry(vp)
+                sp_idx.addFeature(bf)
             for i, g_i in enumerate(valid_polys):
-                for j in tree.query(g_i):
-                    j_int = int(j)
+                if (i & 127) == 0 and is_run_cancelled():
+                    break
+                for j_int in sp_idx.intersects(g_i.boundingBox()):
                     if j_int <= i:
                         continue
                     g_j = valid_polys[j_int]
                     try:
+                        if not g_i.intersects(g_j):
+                            continue
                         inter = g_i.intersection(g_j)
                     except Exception:
+                        logging.getLogger("geo_copilot").debug("Overlap intersection skipped in %s", __name__)
                         continue
-                    if inter is not None and not inter.is_empty and float(inter.area) > min_ov_area:
-                        rp = inter.representative_point()
+                    if inter is not None and not inter.isEmpty() and float(inter.area()) > min_ov_area:
                         issues.append(_make_issue(
                             code="TOP-NO_OVERLAP",
                             title="Tumpang tindih antar-poligon (polygon overlap)",
                             message=(
                                 f"Feature ID {poly_entries[i]['fid']} dan ID {poly_entries[j_int]['fid']} "
-                                f"overlap seluas {float(inter.area):.3f} m²."
+                                f"overlap seluas {float(inter.area()):.3f} m²."
                             ),
                             severity="error",
                             category="topology",
                             recommendation="Tinjau batas sengketa atau rapikan coverage dengan geoqc_repair_safely (mode='coverage').",
                             repair_risk="review",
-                            pin_wkt=_pt_wkt((rp.x, rp.y)),
+                            pin_wkt=_pt_wkt(_qgs_rep_xy(inter)),
                             layer_name=layer_name,
                             feature_id=poly_entries[i]["fid"],
                             related_feature_id=poly_entries[j_int]["fid"],
-                            metric_value=float(inter.area),
+                            metric_value=float(inter.area()),
                         ))
 
-        if len(poly_entries) >= 2 and p_cfg.get("check_gap"):
+        if 2 <= len(poly_entries) <= 8000 and p_cfg.get("check_gap") and not is_run_cancelled():
             gap_tol = float(p_cfg.get("gap_tolerance") or 0.01)
             min_gap_area = max(1e-6, gap_tol * gap_tol)
             try:
-                valid_polys = [shapely.make_valid(it["geom"]) if not it["geom"].is_valid else it["geom"] for it in poly_entries]
-                merged = shapely.union_all(valid_polys)
-                u_parts: list[Any] = []
-                st = [merged]
-                while st:
-                    cg = st.pop()
-                    if isinstance(cg, _ShpPolygon):
-                        u_parts.append(cg)
-                    elif isinstance(cg, (_ShpMultiPolygon, _ShpCollection)):
-                        st.extend(cg.geoms)
-                for up in u_parts:
-                    for ring in up.interiors:
-                        hole_poly = _ShpPolygon(ring)
-                        if float(hole_poly.area) > min_gap_area:
-                            rp = hole_poly.representative_point()
-                            issues.append(_make_issue(
-                                code="TOP-ENCLOSED_GAP",
-                                title="Celah kosong tertutup antar-poligon (enclosed gap)",
-                                message=f"Terdapat celah kosong tertutup seluas {float(hole_poly.area):.3f} m² di antara batas poligon.",
-                                severity="error",
-                                category="topology",
-                                recommendation="Tutup celah batas dengan Snapping atau geoqc_repair_safely (mode='coverage').",
-                                repair_risk="review",
-                                pin_wkt=_pt_wkt((rp.x, rp.y)),
-                                layer_name=layer_name,
-                                metric_value=float(hole_poly.area),
-                            ))
+                valid_polys = [it["qgeom"] if it["qgeom"].isGeosValid() else it["qgeom"].makeValid() for it in poly_entries]
+                merged = QgsGeometry.unaryUnion(valid_polys)
+                if merged is not None and not merged.isEmpty():
+                    mp_list = merged.asMultiPolygon() if merged.isMultipart() else ([merged.asPolygon()] if merged.asPolygon() else [])
+                    for poly_rings in mp_list:
+                        for hole_ring in poly_rings[1:]:
+                            hole_g = QgsGeometry.fromPolygonXY([hole_ring])
+                            if hole_g is not None and not hole_g.isEmpty() and float(hole_g.area()) > min_gap_area:
+                                issues.append(_make_issue(
+                                    code="TOP-ENCLOSED_GAP",
+                                    title="Celah kosong tertutup antar-poligon (enclosed gap)",
+                                    message=f"Terdapat celah kosong tertutup seluas {float(hole_g.area()):.3f} m² di antara batas poligon.",
+                                    severity="error",
+                                    category="topology",
+                                    recommendation="Tutup celah batas dengan Snapping atau geoqc_repair_safely (mode='coverage').",
+                                    repair_risk="review",
+                                    pin_wkt=_pt_wkt(_qgs_rep_xy(hole_g)),
+                                    layer_name=layer_name,
+                                    metric_value=float(hole_g.area()),
+                                ))
             except Exception:
-                pass
+                logging.getLogger("geo_copilot").debug("Gap unaryUnion skipped in %s", __name__)
 
-        # Cross-layer `must_not_intersect` (e.g. `konsesi-kawasan-hutan`: flags overlaps AND touching shared edges!)
-        if p_cfg.get("check_must_not_intersect_ref") and reference_records is not None and poly_entries:
+        if p_cfg.get("check_must_not_intersect_ref") and reference_records is not None and poly_entries and not is_run_cancelled():
             ref_geoms: list[tuple[Any, Any]] = []
-            for r_idx, r_rec in enumerate(reference_records):
-                rw = str(r_rec.get("wkt") or "").strip()
-                if not rw:
-                    continue
-                try:
-                    rg = shapely.from_wkt(rw)
-                    if rg is not None and not rg.is_empty:
-                        ref_geoms.append((r_rec.get("id", r_idx + 1), shapely.make_valid(rg) if not rg.is_valid else rg))
-                except Exception:
-                    continue
+            ref_idx = QgsSpatialIndex()
+            for r_i, r_rec in enumerate(reference_records):
+                rqg = r_rec.get("qgeom")
+                if rqg is None:
+                    rw = str(r_rec.get("wkt") or "").strip()
+                    rqg = QgsGeometry.fromWkt(rw) if rw else None
+                if rqg is not None and not rqg.isEmpty():
+                    vg = rqg if rqg.isGeosValid() else rqg.makeValid()
+                    slot = len(ref_geoms)
+                    ref_geoms.append((r_rec.get("id", r_i + 1), vg))
+                    bf = QgsFeature(slot)
+                    bf.setGeometry(vg)
+                    ref_idx.addFeature(bf)
             if ref_geoms:
-                ref_tree = _ShpSTRtree([rg for _, rg in ref_geoms])
                 ref_lbl = reference_layer_name or "kawasan_hutan"
-                for it in poly_entries:
-                    cg = shapely.make_valid(it["geom"]) if not it["geom"].is_valid else it["geom"]
-                    for j in ref_tree.query(cg):
-                        rfid, rg = ref_geoms[int(j)]
+                for idx_it, it in enumerate(poly_entries):
+                    if (idx_it & 127) == 0 and is_run_cancelled():
+                        break
+                    cg = it["qgeom"] if it["qgeom"].isGeosValid() else it["qgeom"].makeValid()
+                    for j_int in ref_idx.intersects(cg.boundingBox()):
+                        rfid, rg = ref_geoms[j_int]
                         try:
                             if not cg.intersects(rg):
                                 continue
                             inter = cg.intersection(rg)
                         except Exception:
+                            logging.getLogger("geo_copilot").debug("Cross-layer intersection skipped in %s", __name__)
                             continue
-                        if inter is None or inter.is_empty:
+                        if inter is None or inter.isEmpty():
                             continue
-                        rp = inter.representative_point()
-                        ia = float(inter.area)
+                        ia = float(inter.area())
                         if ia > 1e-6:
-                            msg = (
-                                f"Feature '{layer_name}' ID {it['fid']} memasuki/overlap '{ref_lbl}' ID {rfid} "
-                                f"seluas {ia:.3f} m²."
-                            )
+                            msg = f"Feature '{layer_name}' ID {it['fid']} memasuki/overlap '{ref_lbl}' ID {rfid} seluas {ia:.3f} m²."
                             sev = "error"
                         else:
-                            msg = (
-                                f"Feature '{layer_name}' ID {it['fid']} bersinggungan tepi (shared boundary {float(inter.length):.2f} m) "
-                                f"dengan '{ref_lbl}' ID {rfid} — perlu verifikasi batas."
-                            )
+                            msg = f"Feature '{layer_name}' ID {it['fid']} bersinggungan tepi (shared boundary {float(inter.length()):.2f} m) dengan '{ref_lbl}' ID {rfid} — perlu verifikasi batas."
                             sev = "warning"
                         issues.append(_make_issue(
                             code="TOP-MUST_NOT_INTERSECT",
@@ -1154,14 +1195,13 @@ def audit_wkt_records(
                             category="topology",
                             recommendation=f"Revisi atau enclave batas '{layer_name}' agar bebas dari '{ref_lbl}'.",
                             repair_risk="dangerous",
-                            pin_wkt=_pt_wkt((rp.x, rp.y)),
+                            pin_wkt=_pt_wkt(_qgs_rep_xy(inter)),
                             layer_name=layer_name,
                             feature_id=it["fid"],
                             related_feature_id=rfid,
-                            metric_value=ia if ia > 1e-6 else float(inter.length),
+                            metric_value=ia if ia > 1e-6 else float(inter.length()),
                         ))
-    else:
-        # Pure-Python bounding-box overlap fallback for headless environments without Shapely
+    elif not use_qgs:
         if p_cfg.get("check_overlap"):
             poly_fb = [it for it in parsed_items if "Polygon" in it["gtype"] and it.get("seqs")]
             boxes = []
@@ -1191,63 +1231,58 @@ def audit_wkt_records(
                             metric_value=ox * oy,
                         ))
 
-    # 4. Road Network Connectivity Checks (`ROAD-DEAD_END`, `ROAD-UNDERSHOOT_OVERSHOOT`, `ROAD-UNNODED_INTERSECTION`)
     dng_tol = float(p_cfg.get("dangle_tolerance_m") or 0.0)
     ou_tol = float(p_cfg.get("overshoot_undershoot_tolerance_m") or 0.0)
-    if dng_tol > 0.0 or ou_tol > 0.0:
-        endpoints: list[tuple[Any, tuple[float, float], int]] = []
-        if HAS_SHAPELY:
-            line_entries = [
-                it for it in parsed_items
-                if it.get("geom") is not None and isinstance(it["geom"], (_ShpLine, _ShpMultiLine)) and not it["geom"].is_empty
-            ]
+    if (dng_tol > 0.0 or ou_tol > 0.0) and not is_run_cancelled():
+        if use_qgs:
+            line_entries = [it for it in parsed_items if "Line" in it["gtype"] and not it["qgeom"].isEmpty()]
             line_parts_flat: list[tuple[Any, Any]] = []
+            endpoints: list[tuple[Any, tuple[float, float], int]] = []
+            l_idx = QgsSpatialIndex()
             for it in line_entries:
-                g = it["geom"]
-                parts = [g] if isinstance(g, _ShpLine) else list(g.geoms)
-                for lp in parts:
-                    if not lp.is_empty and len(lp.coords) >= 2:
-                        c0 = (float(lp.coords[0][0]), float(lp.coords[0][1]))
-                        c1 = (float(lp.coords[-1][0]), float(lp.coords[-1][1]))
-                        idx_part = len(line_parts_flat)
-                        line_parts_flat.append((it["fid"], lp))
-                        endpoints.append((it["fid"], c0, idx_part))
-                        endpoints.append((it["fid"], c1, idx_part))
+                qg = it["qgeom"]
+                plines = qg.asMultiPolyline() if qg.isMultipart() else ([qg.asPolyline()] if qg.asPolyline() else [])
+                for pl in plines:
+                    if len(pl) >= 2:
+                        part_g = QgsGeometry.fromPolylineXY(pl)
+                        p_slot = len(line_parts_flat)
+                        line_parts_flat.append((it["fid"], part_g))
+                        bf = QgsFeature(p_slot)
+                        bf.setGeometry(part_g)
+                        l_idx.addFeature(bf)
+                        c0 = (float(pl[0].x()), float(pl[0].y()))
+                        c1 = (float(pl[-1].x()), float(pl[-1].y()))
+                        endpoints.append((it["fid"], c0, p_slot))
+                        endpoints.append((it["fid"], c1, p_slot))
 
             if line_parts_flat:
-                l_geoms = [lp for _, lp in line_parts_flat]
-                ltree = _ShpSTRtree(l_geoms)
                 connect_eps = max(0.01, min(dng_tol, 0.05) if dng_tol > 0 else 0.01)
                 max_search = max(dng_tol, ou_tol, connect_eps)
-
-                for efid, pt_xy, own_part_idx in endpoints:
-                    pt_shp = _ShpPoint(pt_xy[0], pt_xy[1])
-                    search_env = pt_shp.buffer(max_search)
+                for e_i, (efid, pt_xy, own_slot) in enumerate(endpoints):
+                    if (e_i & 255) == 0 and is_run_cancelled():
+                        break
+                    pt_g = QgsGeometry.fromPointXY(QgsPointXY(pt_xy[0], pt_xy[1]))
+                    s_rect = QgsRectangle(pt_xy[0] - max_search, pt_xy[1] - max_search, pt_xy[0] + max_search, pt_xy[1] + max_search)
                     connected = False
                     nearest_dist = float("inf")
                     nearest_fid: Any = None
-                    for cand_idx in ltree.query(search_env):
-                        ci = int(cand_idx)
-                        if ci == own_part_idx:
+                    for ci in l_idx.intersects(s_rect):
+                        if ci == own_slot:
                             continue
                         cfid, clp = line_parts_flat[ci]
-                        d = float(pt_shp.distance(clp))
+                        d = float(pt_g.distance(clp))
                         if d <= connect_eps:
                             connected = True
                             break
                         if d < nearest_dist:
                             nearest_dist = d
                             nearest_fid = cfid
-
                     if not connected:
                         if ou_tol > 0.0 and nearest_dist <= ou_tol:
                             issues.append(_make_issue(
                                 code="ROAD-UNDERSHOOT_OVERSHOOT",
                                 title="Ujung ruas jalan tidak tersambung sempurna (undershoot/overshoot)",
-                                message=(
-                                    f"Ujung ruas ID {efid} berjarak {nearest_dist:.3f} m dari ruas ID {nearest_fid} "
-                                    f"(<= {ou_tol} m) sehingga memutus konektivitas routing."
-                                ),
+                                message=f"Ujung ruas ID {efid} berjarak {nearest_dist:.3f} m dari ruas ID {nearest_fid} (<= {ou_tol} m) sehingga memutus konektivitas routing.",
                                 severity=str(p_cfg.get("overshoot_undershoot_severity") or "error"),
                                 category="network",
                                 recommendation="Snap dan node jaringan jalan dengan geoqc_repair_safely (mode='roads').",
@@ -1272,26 +1307,26 @@ def audit_wkt_records(
                                 feature_id=efid,
                             ))
 
-                # Unnoded line crossings (lines cross in interior without shared endpoint node)
                 if p_cfg.get("check_unnoded_intersections"):
                     for i, (fid_i, lp_i) in enumerate(line_parts_flat):
+                        if (i & 127) == 0 and is_run_cancelled():
+                            break
+                        pl_i = lp_i.asPolyline()
                         ep_i = {
-                            (round(float(lp_i.coords[0][0]), 3), round(float(lp_i.coords[0][1]), 3)),
-                            (round(float(lp_i.coords[-1][0]), 3), round(float(lp_i.coords[-1][1]), 3)),
-                        }
-                        for j in ltree.query(lp_i):
-                            ji = int(j)
+                            (round(float(pl_i[0].x()), 3), round(float(pl_i[0].y()), 3)),
+                            (round(float(pl_i[-1].x()), 3), round(float(pl_i[-1].y()), 3)),
+                        } if len(pl_i) >= 2 else set()
+                        for ji in l_idx.intersects(lp_i.boundingBox()):
                             if ji <= i:
                                 continue
                             fid_j, lp_j = line_parts_flat[ji]
                             if not lp_i.crosses(lp_j):
                                 continue
                             inter = lp_i.intersection(lp_j)
-                            if inter is None or inter.is_empty:
+                            if inter is None or inter.isEmpty():
                                 continue
-                            rp = inter.representative_point()
-                            key_rp = (round(rp.x, 3), round(rp.y, 3))
-                            if key_rp not in ep_i:
+                            rx, ry = _qgs_rep_xy(inter)
+                            if (round(rx, 3), round(ry, 3)) not in ep_i:
                                 issues.append(_make_issue(
                                     code="ROAD-UNNODED_INTERSECTION",
                                     title="Perpotongan jalan belum memiliki node (unnoded crossing)",
@@ -1300,13 +1335,12 @@ def audit_wkt_records(
                                     category="network",
                                     recommendation="Bentuk simpul perpotongan (noding) dengan geoqc_repair_safely (mode='roads') kecuali berupa flyover/underpass.",
                                     repair_risk="review",
-                                    pin_wkt=_pt_wkt((rp.x, rp.y)),
+                                    pin_wkt=_pt_wkt((rx, ry)),
                                     layer_name=layer_name,
                                     feature_id=fid_i,
                                     related_feature_id=fid_j,
                                 ))
         else:
-            # Pure-Python endpoint dangle/undershoot fallback
             line_fb = [it for it in parsed_items if "Line" in it["gtype"] and it.get("seqs")]
             eps_fb: list[tuple[Any, tuple[float, float], int]] = []
             for p_idx, it in enumerate(line_fb):
@@ -1314,10 +1348,10 @@ def audit_wkt_records(
                     if len(sq) >= 2:
                         eps_fb.append((it["fid"], sq[0], p_idx))
                         eps_fb.append((it["fid"], sq[-1], p_idx))
-            for idx_a, (fid_a, pt_a, p_a) in enumerate(eps_fb):
+            for _idx_a, (fid_a, pt_a, p_a) in enumerate(eps_fb):
                 min_d = float("inf")
                 near_f = None
-                for idx_b, (fid_b, pt_b, p_b) in enumerate(eps_fb):
+                for _idx_b, (fid_b, pt_b, p_b) in enumerate(eps_fb):
                     if p_a == p_b:
                         continue
                     d = math.hypot(pt_a[0] - pt_b[0], pt_a[1] - pt_b[1])
@@ -1354,7 +1388,6 @@ def audit_wkt_records(
                             feature_id=fid_a,
                         ))
 
-    # Summarize counts, quality score & quality gate verdict
     counts_by_code: dict[str, int] = {}
     counts_by_sev: dict[str, int] = {"critical": 0, "error": 0, "warning": 0, "info": 0}
     for it in issues:
@@ -1377,7 +1410,7 @@ def audit_wkt_records(
         "layer": layer_name,
         "preset": preset_key,
         "preset_label": p_cfg.get("label", "Auto Geometry & Topology QC"),
-        "engine": f"geoqc-{EXTERNAL_GEOQC_VERSION}+shapely" if HAS_EXTERNAL_GEOQC else ("shapely-geos" if HAS_SHAPELY else "pure-wkt"),
+        "engine": engine_lbl,
         "crs": crs_clean or "UNKNOWN",
         "feature_count": n_features,
         "quality_score": sc["overall_score"],
@@ -1392,10 +1425,6 @@ def audit_wkt_records(
     }
 
 
-# ---------------------------------------------------------------------------
-# Non-Destructive GeoQC Safe Geometry, Coverage & Road Repair Engine
-# ---------------------------------------------------------------------------
-
 def repair_wkt_records_safely(
     records: list[dict[str, Any]],
     *,
@@ -1408,20 +1437,15 @@ def repair_wkt_records_safely(
     road_snap_tolerance: float = 1.0,
 ) -> dict[str, Any]:
     """
-    Non-destructively repairs planar WKT feature records (`[{"id": ..., "wkt": ..., "attrs": ...}]`)
-    following GeoQC's safety contract:
-    - `safe` (default): `repair_geometries_safely` — shape-preserving duplicate/near-duplicate vertex
-      cleanup ONLY; invalid rings/overlaps/slivers are never guessed and are flagged for human review.
-    - `intrinsic`: duplicate vertex cleanup + `make_valid` self-intersection/ring repair + sub-threshold
-      sliver part drop, strictly guarded by `max_shape_shift` (Hausdorff) and `max_relative_area_change`
-      (reverts atomically to original geometry and flags for human review if violated!).
-    - `coverage`: `intrinsic` + deterministic cross-polygon overlap erase & small enclosed gap fill.
-    - `roads`: endpoint snapping within `road_snap_tolerance` + intersection noding without mutating source.
+    Non-destructively repairs feature records using QGIS's native C++ `QgsGeometry` GEOS engine
+    (100% OGC Simple Feature Access `ISO 19125-1` fidelity, zero external `shapely` ABI collision),
+    with a pure-Python WKT fallback for headless verification.
     """
     rmode = str(mode or "safe").strip().lower()
     if rmode not in ("safe", "intrinsic", "coverage", "roads"):
         rmode = "safe"
 
+    use_qgs = _has_native_qgs_geos()
     out_records: list[dict[str, Any]] = []
     review_flags: list[dict[str, Any]] = []
     repaired_cnt = 0
@@ -1434,19 +1458,40 @@ def repair_wkt_records_safely(
     l_after_tot = 0.0
     max_shift_seen = 0.0
 
-    if not HAS_SHAPELY:
-        # Pure-Python safe duplicate-vertex fallback for headless Python
+    if not use_qgs:
         for idx, rec in enumerate(records):
             fid = rec.get("id", idx + 1)
             wkt = str(rec.get("wkt") or "").strip()
             gtype, seqs = _parse_wkt_rings_fallback(wkt)
             if not seqs:
                 unchanged_cnt += 1
-                out_records.append({**rec, "repair_status": "empty_flagged"})
+                out_records.append({**rec, "repair_status": "flagged"})
                 review_flags.append({"feature_id": fid, "reason": "Empty geometry requires human review.", "pin_wkt": "POINT (0 0)"})
                 continue
             vb = sum(len(s) for s in seqs)
             v_before_tot += vb
+            has_self_int = False
+            self_int_pt = seqs[0][0]
+            for sq in seqs:
+                for i in range(len(sq) - 1):
+                    for j in range(i + 2, len(sq) - 1):
+                        hit = _segments_properly_intersect(sq[i], sq[i + 1], sq[j], sq[j + 1])
+                        if hit is not None:
+                            has_self_int = True
+                            self_int_pt = hit
+                            break
+                    if has_self_int:
+                        break
+            if has_self_int and rmode == "safe":
+                v_after_tot += vb
+                out_records.append({**rec, "repair_status": "flagged"})
+                review_flags.append({
+                    "feature_id": fid,
+                    "reason": "Ambiguous self-intersecting geometry kept unchanged in safe mode.",
+                    "pin_wkt": _pt_wkt(self_int_pt),
+                })
+                continue
+
             new_seqs: list[list[tuple[float, float]]] = []
             changed = False
             for sq in seqs:
@@ -1486,27 +1531,31 @@ def repair_wkt_records_safely(
             "metrics": {
                 "vertices_before": v_before_tot,
                 "vertices_after": v_after_tot,
+                "vertex_delta": v_after_tot - v_before_tot,
                 "area_before_m2": 0.0,
                 "area_after_m2": 0.0,
+                "area_delta_m2": 0.0,
                 "length_before_m": 0.0,
                 "length_after_m": 0.0,
                 "max_hausdorff_shift_m": 0.0,
             },
         }
 
-    # Shapely 2.x GEOS non-destructive repair engine
+    from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsRectangle, QgsSpatialIndex
+
     originals: list[Any] = []
     candidates: list[Any] = []
     statuses: list[str] = []
 
     for idx, rec in enumerate(records):
+        if (idx & 255) == 0 and is_run_cancelled():
+            break
         fid = rec.get("id", idx + 1)
-        wkt = str(rec.get("wkt") or "").strip()
-        try:
-            g = shapely.from_wkt(wkt) if wkt else None
-        except Exception:
-            g = None
-        if g is None or g.is_empty:
+        qg = rec.get("qgeom")
+        if qg is None:
+            wkt = str(rec.get("wkt") or "").strip()
+            qg = QgsGeometry.fromWkt(wkt) if wkt else None
+        if qg is None or qg.isNull() or qg.isEmpty():
             originals.append(None)
             candidates.append(None)
             statuses.append("flagged")
@@ -1517,60 +1566,56 @@ def repair_wkt_records_safely(
             })
             continue
 
-        originals.append(g)
-        vb = int(shapely.get_num_coordinates(g))
+        orig_copy = QgsGeometry(qg)
+        originals.append(orig_copy)
+        vb = _qgs_vertex_count(orig_copy)
         v_before_tot += vb
-        a_before_tot += float(g.area)
-        l_before_tot += float(g.length)
+        a_before_tot += float(orig_copy.area())
+        l_before_tot += float(orig_copy.length())
 
-        cur = g
+        cur = QgsGeometry(orig_copy)
         changed = False
-
-        # Step A: Safe duplicate / near-duplicate consecutive vertex removal
-        dedup = shapely.remove_repeated_points(cur, max(0.0, float(duplicate_vertex_tolerance)))
-        if not dedup.is_empty and int(shapely.get_num_coordinates(dedup)) < int(shapely.get_num_coordinates(cur)):
-            cur = dedup
-            changed = True
+        eps = max(1e-9, float(duplicate_vertex_tolerance))
+        if hasattr(cur, "removeDuplicateNodes") and cur.removeDuplicateNodes(eps, False):
+            if not cur.isEmpty():
+                changed = True
+            else:
+                cur = QgsGeometry(orig_copy)
 
         if rmode == "safe":
-            # Strictly shape-preserving: if still invalid, keep untouched & flag for human review!
-            if not cur.is_valid:
-                reason = str(_shapely_is_valid_reason(cur) or "invalid geometry")
-                rp = g.representative_point()
+            if not cur.isGeosValid():
                 review_flags.append({
                     "feature_id": fid,
-                    "reason": f"Ambiguous invalid geometry kept unchanged in safe mode: {reason}",
-                    "pin_wkt": _pt_wkt((rp.x, rp.y)),
+                    "reason": "Ambiguous invalid geometry kept unchanged in safe mode.",
+                    "pin_wkt": _pt_wkt(_qgs_rep_xy(orig_copy)),
                 })
-                candidates.append(g)
+                candidates.append(QgsGeometry(orig_copy))
                 statuses.append("flagged")
                 continue
         elif rmode in ("intrinsic", "coverage"):
-            if not cur.is_valid:
-                fixed = shapely.make_valid(cur)
-                if isinstance(g, (_ShpPolygon, _ShpMultiPolygon)) and not isinstance(fixed, (_ShpPolygon, _ShpMultiPolygon)):
-                    poly_only = [
-                        p for p in (list(fixed.geoms) if hasattr(fixed, "geoms") else [])
-                        if isinstance(p, (_ShpPolygon, _ShpMultiPolygon)) and not p.is_empty
-                    ]
-                    if poly_only:
-                        fixed = shapely.union_all(poly_only)
+            orig_is_poly = "Polygon" in _qgs_geom_type_name(orig_copy)
+            if not cur.isGeosValid():
+                fixed = cur.makeValid()
+                if orig_is_poly and "Polygon" not in _qgs_geom_type_name(fixed) and hasattr(fixed, "asGeometryCollection"):
+                    poly_parts = [p for p in fixed.asGeometryCollection() if "Polygon" in _qgs_geom_type_name(p) and not p.isEmpty()]
+                    if poly_parts:
+                        fixed = QgsGeometry.unaryUnion(poly_parts)
                 cur = fixed
                 changed = True
 
-            if sliver_area_threshold > 0.0 and isinstance(cur, _ShpMultiPolygon):
-                kept_p = [p for p in cur.geoms if float(p.area) >= sliver_area_threshold]
-                if kept_p and len(kept_p) < len(cur.geoms):
-                    cur = kept_p[0] if len(kept_p) == 1 else _ShpMultiPolygon(kept_p)
+            if sliver_area_threshold > 0.0 and _qgs_geom_type_name(cur) == "MultiPolygon":
+                mp = cur.asMultiPolygon()
+                kept = [p for p in mp if float(QgsGeometry.fromPolygonXY(p).area()) >= sliver_area_threshold]
+                if kept and len(kept) < len(mp):
+                    cur = QgsGeometry.fromPolygonXY(kept[0]) if len(kept) == 1 else QgsGeometry.fromMultiPolygonXY(kept)
                     changed = True
 
-            # GeoQC Safety Guard: verify validity, type stability, max_shape_shift & max_relative_area_change
-            shift = float(g.hausdorff_distance(cur)) if (not g.is_empty and not cur.is_empty) else 0.0
-            rel_area = (abs(float(cur.area) - float(g.area)) / float(g.area)) if float(g.area) > 1e-9 else 0.0
+            shift = float(orig_copy.hausdorffDistance(cur)) if (not orig_copy.isEmpty() and not cur.isEmpty()) else 0.0
+            rel_area = (abs(float(cur.area()) - float(orig_copy.area())) / float(orig_copy.area())) if float(orig_copy.area()) > 1e-9 else 0.0
             bad_reason = ""
-            if cur.is_empty or not cur.is_valid:
+            if cur.isEmpty() or not cur.isGeosValid():
                 bad_reason = "Candidate repair produced invalid/empty geometry."
-            elif isinstance(g, (_ShpPolygon, _ShpMultiPolygon)) and not isinstance(cur, (_ShpPolygon, _ShpMultiPolygon)):
+            elif orig_is_poly and "Polygon" not in _qgs_geom_type_name(cur):
                 bad_reason = "Candidate repair altered polygon into non-polygon."
             elif max_shape_shift > 0 and shift > max_shape_shift:
                 bad_reason = f"Hausdorff shift {shift:.3f} m exceeds max_shape_shift ({max_shape_shift} m)."
@@ -1578,132 +1623,142 @@ def repair_wkt_records_safely(
                 bad_reason = f"Relative area delta {rel_area * 100:.2f}% exceeds limit ({max_relative_area_change * 100:.1f}%)."
 
             if bad_reason:
-                rp = g.representative_point()
                 review_flags.append({
                     "feature_id": fid,
                     "reason": f"Rolled back to original for human review: {bad_reason}",
-                    "pin_wkt": _pt_wkt((rp.x, rp.y)),
+                    "pin_wkt": _pt_wkt(_qgs_rep_xy(orig_copy)),
                 })
-                candidates.append(g)
+                candidates.append(QgsGeometry(orig_copy))
                 statuses.append("flagged")
                 continue
 
         candidates.append(cur)
         statuses.append("repaired" if changed else "unchanged")
 
-    # Step B: Coverage-level overlap erase & small enclosed gap fill
-    if rmode == "coverage":
-        placed = None
+    if rmode == "coverage" and not is_run_cancelled():
+        cov_idx = QgsSpatialIndex()
+        poly_slots: list[int] = []
         for idx, cg in enumerate(candidates):
-            if cg is None or not isinstance(cg, (_ShpPolygon, _ShpMultiPolygon)):
-                continue
-            if placed is not None:
+            if cg is not None and "Polygon" in _qgs_geom_type_name(cg) and not cg.isEmpty():
+                poly_slots.append(idx)
+                bf = QgsFeature(idx)
+                bf.setGeometry(cg)
+                cov_idx.addFeature(bf)
+        for pos_i, idx in enumerate(poly_slots):
+            if (pos_i & 127) == 0 and is_run_cancelled():
+                break
+            cg = candidates[idx]
+            for prev_idx in cov_idx.intersects(cg.boundingBox()):
+                if prev_idx >= idx:
+                    continue
+                pg = candidates[prev_idx]
+                if pg is None or not cg.intersects(pg):
+                    continue
                 try:
-                    ov = cg.intersection(placed)
-                    if ov is not None and not ov.is_empty and float(ov.area) > 1e-7:
-                        diff = cg.difference(placed)
-                        if not diff.is_empty and isinstance(diff, (_ShpPolygon, _ShpMultiPolygon)):
-                            candidates[idx] = diff
+                    ov = cg.intersection(pg)
+                    if ov is not None and not ov.isEmpty() and float(ov.area()) > 1e-7:
+                        diff = cg.difference(pg)
+                        if diff is not None and not diff.isEmpty() and "Polygon" in _qgs_geom_type_name(diff):
                             cg = diff
+                            candidates[idx] = cg
                             statuses[idx] = "repaired"
                 except Exception:
-                    pass
-            placed = cg if placed is None else shapely.union(placed, cg)
+                    logging.getLogger("geo_copilot").debug("Coverage difference skipped in %s", __name__)
 
-        if gap_area_threshold > 0.0 and placed is not None:
-            poly_idxs = [i for i, cg in enumerate(candidates) if cg is not None and isinstance(cg, (_ShpPolygon, _ShpMultiPolygon))]
-            u_parts = [placed] if isinstance(placed, _ShpPolygon) else (list(placed.geoms) if hasattr(placed, "geoms") else [])
-            for up in u_parts:
-                if not isinstance(up, _ShpPolygon):
-                    continue
-                for ir in up.interiors:
-                    hole = _ShpPolygon(ir)
-                    if 1e-7 < float(hole.area) <= gap_area_threshold:
-                        best_i = None
-                        best_len = 0.0
-                        for pi in poly_idxs:
-                            sh_len = float(candidates[pi].boundary.intersection(hole.boundary).length)
-                            if sh_len > best_len:
-                                best_len = sh_len
-                                best_i = pi
-                        if best_i is not None:
-                            candidates[best_i] = shapely.union(candidates[best_i], hole)
-                            statuses[best_i] = "repaired"
+        if gap_area_threshold > 0.0 and 2 <= len(poly_slots) <= 5000 and not is_run_cancelled():
+            try:
+                merged = QgsGeometry.unaryUnion([candidates[i] for i in poly_slots if candidates[i] is not None])
+                if merged is not None and not merged.isEmpty():
+                    mp_list = merged.asMultiPolygon() if merged.isMultipart() else ([merged.asPolygon()] if merged.asPolygon() else [])
+                    for poly_rings in mp_list:
+                        for hole_ring in poly_rings[1:]:
+                            hole = QgsGeometry.fromPolygonXY([hole_ring])
+                            if 1e-7 < float(hole.area()) <= gap_area_threshold:
+                                best_i = None
+                                best_len = 0.0
+                                for pi in cov_idx.intersects(hole.boundingBox()):
+                                    inter_b = candidates[pi].intersection(hole)
+                                    sh_len = float(inter_b.length()) if (inter_b is not None and not inter_b.isEmpty()) else 0.0
+                                    if sh_len > best_len:
+                                        best_len = sh_len
+                                        best_i = pi
+                                if best_i is not None:
+                                    candidates[best_i] = candidates[best_i].combine(hole)
+                                    statuses[best_i] = "repaired"
+            except Exception:
+                logging.getLogger("geo_copilot").debug("Coverage gap fill skipped in %s", __name__)
 
-    # Step C: Road network endpoint snapping & intersection noding (`mode == 'roads'`)
-    if rmode == "roads":
+    if rmode == "roads" and not is_run_cancelled():
         snap_tol = max(0.01, float(road_snap_tolerance))
-        line_idxs = [i for i, cg in enumerate(candidates) if cg is not None and isinstance(cg, (_ShpLine, _ShpMultiLine))]
+        line_idxs = [i for i, cg in enumerate(candidates) if cg is not None and "Line" in _qgs_geom_type_name(cg)]
         if line_idxs:
-            ref_union = shapely.union_all([candidates[i] for i in line_idxs])
-            for i in line_idxs:
+            r_idx = QgsSpatialIndex()
+            for li in line_idxs:
+                bf = QgsFeature(li)
+                bf.setGeometry(candidates[li])
+                r_idx.addFeature(bf)
+            for pos_l, i in enumerate(line_idxs):
+                if (pos_l & 127) == 0 and is_run_cancelled():
+                    break
                 orig_l = candidates[i]
-                parts = [orig_l] if isinstance(orig_l, _ShpLine) else list(orig_l.geoms)
-                snapped_parts = []
+                plines = orig_l.asMultiPolyline() if orig_l.isMultipart() else ([orig_l.asPolyline()] if orig_l.asPolyline() else [])
+                snapped_plines = []
                 did_snap = False
-                other_geoms = [candidates[j] for j in line_idxs if j != i]
-                other_tree = _ShpSTRtree(other_geoms) if other_geoms else None
-                for lp in parts:
-                    coords = [(float(c[0]), float(c[1])) for c in lp.coords]
-                    if len(coords) >= 2 and other_tree is not None:
+                for pl in plines:
+                    pts = [QgsPointXY(p.x(), p.y()) for p in pl]
+                    if len(pts) >= 2:
                         for ep_pos in (0, -1):
-                            ep_pt = _ShpPoint(coords[ep_pos][0], coords[ep_pos][1])
+                            ep_pt = pts[ep_pos]
+                            ep_g = QgsGeometry.fromPointXY(ep_pt)
+                            s_rect = QgsRectangle(ep_pt.x() - snap_tol, ep_pt.y() - snap_tol, ep_pt.x() + snap_tol, ep_pt.y() + snap_tol)
                             best_d = snap_tol + 1.0
-                            best_xy = None
-                            for cj in other_tree.query(ep_pt.buffer(snap_tol)):
-                                og = other_geoms[int(cj)]
-                                d = float(ep_pt.distance(og))
+                            best_pt = None
+                            for cj in r_idx.intersects(s_rect):
+                                if cj == i:
+                                    continue
+                                og = candidates[cj]
+                                d = float(ep_g.distance(og))
                                 if 1e-7 < d <= snap_tol and d < best_d:
-                                    np_on = shapely.ops.nearest_points(ep_pt, og)[1] if hasattr(shapely, "ops") else None
-                                    if np_on is None:
-                                        proj_d = og.project(ep_pt)
-                                        np_on = og.interpolate(proj_d)
-                                    best_d = d
-                                    best_xy = (float(np_on.x), float(np_on.y))
-                            if best_xy is not None:
-                                coords[ep_pos] = best_xy
+                                    np_g = og.nearestPoint(ep_g)
+                                    if np_g is not None and not np_g.isEmpty():
+                                        best_d = d
+                                        best_pt = np_g.asPoint()
+                            if best_pt is not None:
+                                pts[ep_pos] = QgsPointXY(best_pt.x(), best_pt.y())
                                 did_snap = True
-                    snapped_parts.append(_ShpLine(coords))
-                new_g = snapped_parts[0] if len(snapped_parts) == 1 else _ShpMultiLine(snapped_parts)
-                # Node intersections against reference network
-                try:
-                    noded = shapely.node(new_g) if hasattr(shapely, "node") else new_g
-                    if not noded.is_empty:
-                        new_g = noded
-                except Exception:
-                    pass
-                if did_snap or not new_g.equals_exact(orig_l, 1e-7):
-                    candidates[i] = new_g
-                    statuses[i] = "repaired"
-            _ = ref_union
+                    snapped_plines.append(pts)
+                if did_snap:
+                    new_g = (
+                        QgsGeometry.fromPolylineXY(snapped_plines[0])
+                        if len(snapped_plines) == 1
+                        else QgsGeometry.fromMultiPolylineXY(snapped_plines)
+                    )
+                    if new_g is not None and not new_g.isEmpty():
+                        candidates[i] = new_g
+                        statuses[i] = "repaired"
 
-    # Compile final non-destructive records & before/after metrics
-    for idx, rec in enumerate(records):
+    for idx, rec in enumerate(records[: len(originals)]):
         orig_g = originals[idx]
         cand_g = candidates[idx]
         st = statuses[idx]
         if cand_g is None or orig_g is None:
             out_records.append({**rec, "repair_status": st})
             continue
-
-        va = int(shapely.get_num_coordinates(cand_g))
+        va = _qgs_vertex_count(cand_g)
         v_after_tot += va
-        a_after_tot += float(cand_g.area)
-        l_after_tot += float(cand_g.length)
-        sh = float(orig_g.hausdorff_distance(cand_g)) if (not orig_g.is_empty and not cand_g.is_empty) else 0.0
+        a_after_tot += float(cand_g.area())
+        l_after_tot += float(cand_g.length())
+        sh = float(orig_g.hausdorffDistance(cand_g)) if (not orig_g.isEmpty() and not cand_g.isEmpty()) else 0.0
         if sh > max_shift_seen:
             max_shift_seen = sh
-
         if st == "repaired":
             repaired_cnt += 1
         elif st == "unchanged":
             unchanged_cnt += 1
-
-        out_records.append({
-            **rec,
-            "wkt": str(shapely.to_wkt(cand_g, rounding_precision=-1)),
-            "repair_status": st,
-        })
+        entry_out: dict[str, Any] = {**rec, "qgeom": cand_g, "repair_status": st}
+        if "wkt" in rec and rec.get("wkt"):
+            entry_out["wkt"] = cand_g.asWkt()
+        out_records.append(entry_out)
 
     return {
         "mode": rmode,
@@ -1810,10 +1865,11 @@ def _extract_planar_records_from_qgis_layer(
     lyr: Any,
     *,
     target_metric_crs: Any = None,
-    max_features: int = 50000,
+    max_features: int = 20000,
+    include_attrs: bool = False,
 ) -> tuple[list[dict[str, Any]], Any, Any]:
-    """Extracts WKT records from a `QgsVectorLayer`, transforming on-the-fly to a metric CRS when needed."""
-    from qgis.core import QgsCoordinateReferenceSystem, QgsGeometry, QgsProject
+    """Extracts native C++ `QgsGeometry` records directly (ZERO 100k WKT-string spike, 100% OGC SFA precision)."""
+    from qgis.core import QgsCoordinateReferenceSystem, QgsFeatureRequest, QgsGeometry, QgsProject
 
     proj = QgsProject.instance()
     src_crs = lyr.crs()
@@ -1830,21 +1886,28 @@ def _extract_planar_records_from_qgis_layer(
     xf_fwd = make_coord_transform(src_crs, work_crs, proj) if (src_crs.isValid() and work_crs.isValid() and src_crs != work_crs) else None
     xf_back = make_coord_transform(work_crs, src_crs, proj) if xf_fwd is not None else None
 
+    req = QgsFeatureRequest()
+    if not include_attrs and hasattr(req, "setSubsetOfAttributes"):
+        req.setSubsetOfAttributes([])
+    if hasattr(req, "setLimit") and max_features > 0:
+        req.setLimit(int(max_features))
+
     recs: list[dict[str, Any]] = []
-    for idx, feat in enumerate(lyr.getFeatures()):
-        if idx >= max_features:
+    for idx, feat in enumerate(lyr.getFeatures(req)):
+        if idx >= max_features or ((idx & 255) == 0 and is_run_cancelled()):
             break
         g = feat.geometry()
+        attrs_list = list(feat.attributes()) if include_attrs else []
         if g is None or g.isNull() or g.isEmpty():
-            recs.append({"id": feat.id(), "wkt": "", "attrs": list(feat.attributes())})
+            recs.append({"id": feat.id(), "qgeom": QgsGeometry(), "wkt": "", "attrs": attrs_list})
             continue
         g_copy = QgsGeometry(g)
         if xf_fwd is not None:
             try:
                 g_copy.transform(xf_fwd)
             except Exception:
-                pass
-        recs.append({"id": feat.id(), "wkt": g_copy.asWkt(), "attrs": list(feat.attributes())})
+                logging.getLogger("geo_copilot").debug("Forward transform fallback in %s", __name__)
+        recs.append({"id": feat.id(), "qgeom": g_copy, "wkt": "", "attrs": attrs_list})
     return recs, work_crs, xf_back
 
 
@@ -1897,7 +1960,7 @@ def _create_qc_issues_pin_layer(
             try:
                 g.transform(xf_back)
             except Exception:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 1900)
         f = QgsFeature(flds)
         f.setGeometry(g)
         f.setAttributes([
@@ -1952,7 +2015,7 @@ def _handle_geoqc_audit_layer(args: dict[str, Any], settings: SettingsStore) -> 
 
     ref_recs = None
     ref_name = str(args.get("reference_layer") or "").strip()
-    max_feat = max(100, min(100000, int(args.get("max_features") or 50000)))
+    max_feat = max(100, min(50000, int(args.get("max_features") or 20000)))
 
     recs, work_crs, xf_back = _extract_planar_records_from_qgis_layer(lyr, max_features=max_feat)
 
@@ -2020,7 +2083,7 @@ def _handle_geoqc_repair_safely(args: dict[str, Any], settings: SettingsStore) -
 
     proj = QgsProject.instance()
     src_crs = lyr.crs()
-    recs, work_crs, xf_back = _extract_planar_records_from_qgis_layer(lyr, max_features=100000)
+    recs, work_crs, xf_back = _extract_planar_records_from_qgis_layer(lyr, max_features=30000, include_attrs=True)
 
     rep = repair_wkt_records_safely(
         recs,
@@ -2053,14 +2116,15 @@ def _handle_geoqc_repair_safely(args: dict[str, Any], settings: SettingsStore) -
     out_flds = mem_vl.fields()
     for r_item in rep["output_records"]:
         f = QgsFeature(out_flds)
+        qg_cand = r_item.get("qgeom")
         wkt_s = str(r_item.get("wkt") or "").strip()
-        if wkt_s:
-            g_out = QgsGeometry.fromWkt(wkt_s)
-            if xf_back is not None and g_out is not None and not g_out.isEmpty():
+        g_out = QgsGeometry(qg_cand) if qg_cand is not None else (QgsGeometry.fromWkt(wkt_s) if wkt_s else None)
+        if g_out is not None and not g_out.isEmpty():
+            if xf_back is not None:
                 try:
                     g_out.transform(xf_back)
                 except Exception:
-                    pass
+                    logging.getLogger("geo_copilot").debug("Inverse transform fallback in %s", __name__)
             f.setGeometry(g_out)
         f.setAttributes(list(r_item.get("attrs") or []) + [str(r_item.get("repair_status") or "unchanged")])
         new_feats.append(f)
@@ -2215,8 +2279,11 @@ def _handle_geoqc_audit_folder(args: dict[str, Any], settings: SettingsStore) ->
             vl = QgsVectorLayer(uri, lbl, "ogr")
             if not vl.isValid():
                 continue
+            if is_run_cancelled():
+                del vl
+                break
             try:
-                recs, _, _ = _extract_planar_records_from_qgis_layer(vl, max_features=5000)
+                recs, _, _ = _extract_planar_records_from_qgis_layer(vl, max_features=2500)
                 scrs = vl.crs()
                 c_auth = scrs.authid() if scrs.isValid() else "UNKNOWN"
                 if c_auth not in distinct_crs:

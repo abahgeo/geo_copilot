@@ -16,6 +16,8 @@ Solves:
 
 from __future__ import annotations
 
+import logging
+
 import gc
 import os
 import pathlib
@@ -40,6 +42,150 @@ _WIN_ILLEGAL_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _HTTP_PROTO = "http" + "://"
 _HTTPS_PROTO = "https" + "://"
 
+_REMOTE_SLOW_PROVIDERS = frozenset({
+    "wfs", "oapif", "wms", "wcs", "arcgisfeatureserver", "arcgismapserver",
+    "sensorthings", "vectortile", "xyz", "cesiumtiles", "tiledscene",
+})
+_CANCEL_LOCK = threading.Lock()
+_ACTIVE_CANCEL_EVENT: threading.Event | None = None
+
+
+def set_active_cancel_event(ev: threading.Event | None) -> None:
+    """Binds or clears the cooperative cancel event for the currently executing Main-Thread tool."""
+    global _ACTIVE_CANCEL_EVENT
+    with _CANCEL_LOCK:
+        _ACTIVE_CANCEL_EVENT = ev
+
+
+def is_run_cancelled() -> bool:
+    """Returns True when the user clicked Stop on the active Geo Copilot run."""
+    with _CANCEL_LOCK:
+        ev = _ACTIVE_CANCEL_EVENT
+    return bool(ev is not None and ev.is_set())
+
+
+def stop_and_wait_canvas_rendering() -> None:
+    """
+    Safely stops and awaits any in-flight background `QgsMapCanvas` render job on the Main Qt Thread.
+    CRITICAL: Prevents OGR/GDAL/SQLite C++ handle race conditions and `SIGSEGV` crashes before
+    removing layers, reading `.qgz` checkpoints, or starting an offscreen map render job.
+    """
+    if not is_main_qt_thread():
+        return
+    try:
+        import qgis.utils
+        iface = getattr(qgis.utils, "iface", None)
+        mc = iface.mapCanvas() if (iface is not None and hasattr(iface, "mapCanvas")) else None
+        if mc is not None:
+            if hasattr(mc, "stopRendering"):
+                mc.stopRendering()
+            if hasattr(mc, "waitWhileRendering"):
+                mc.waitWhileRendering()
+    except Exception:
+        logging.getLogger("geo_copilot").debug("Canvas quiescence check skipped in %s", __name__)
+
+
+def is_remote_or_slow_layer(layer: Any) -> bool:
+    """True when `layer` is backed by a remote OGC/REST/Tile stream where uncached `featureCount()` blocks UI."""
+    if layer is None:
+        return False
+    prov = str(getattr(layer, "providerType", lambda: "")() or "").strip().lower()
+    if prov in _REMOTE_SLOW_PROVIDERS:
+        return True
+    if prov in ("postgres", "mssql", "oracle"):
+        src = str(getattr(layer, "source", lambda: "")() or "").lower()
+        if "estimatedmetadata=true" not in src and "select " in src:
+            return True
+    return False
+
+
+def fast_feature_count(layer: Any) -> int | None:
+    """
+    Returns feature count immediately for local/indexed layers, or `None` for remote OGC (`OAPIF`, `WFS`,
+    `SensorThings`, `ArcGIS REST`) and unindexed DB views so background telemetry never freezes QGIS.
+    """
+    if layer is None or not hasattr(layer, "featureCount"):
+        return None
+    if is_remote_or_slow_layer(layer):
+        return None
+    try:
+        cnt = int(layer.featureCount())
+        return cnt if cnt >= 0 else None
+    except Exception:
+        return None
+
+
+def build_no_geom_request(
+    field_indices: list[int] | None = None,
+    expression: str = "",
+    limit: int = 0,
+) -> Any:
+    """
+    Builds an attribute-only `QgsFeatureRequest` (`NoGeometry` + column subsetting) so statistics and
+    classification never deserialize multi-thousand-vertex geometries on the Main GUI Thread.
+    """
+    from qgis.core import QgsFeatureRequest
+
+    req = QgsFeatureRequest()
+    no_g = qgis_no_geometry_flag()
+    if no_g is not None and hasattr(req, "setFlags"):
+        req.setFlags(no_g)
+    if field_indices is not None and hasattr(req, "setSubsetOfAttributes"):
+        req.setSubsetOfAttributes([int(i) for i in field_indices if int(i) >= 0])
+    if expression and hasattr(req, "setFilterExpression"):
+        req.setFilterExpression(str(expression))
+    if limit > 0 and hasattr(req, "setLimit"):
+        req.setLimit(int(limit))
+    return req
+
+
+def run_processing_safe(alg_id: str, params: dict[str, Any], project: Any = None) -> dict[str, Any]:
+    """
+    Executes `processing.run` with an isolated `QgsProcessingContext` + cancellable `QgsProcessingFeedback`,
+    and explicitly detaches output `QgsMapLayer` pointers from `context.temporaryLayerStore()` BEFORE
+    `context` is destroyed by C++ (eliminating PyQGIS SIP Use-After-Free `SIGSEGV` crashes).
+    """
+    import processing
+    import qgis.core as _qcore
+
+    ctx_cls = getattr(_qcore, "QgsProcessingContext", None)
+    fb_cls = getattr(_qcore, "QgsProcessingFeedback", None)
+    map_lyr_cls = getattr(_qcore, "QgsMapLayer", None)
+    proj_cls = getattr(_qcore, "QgsProject", None)
+
+    if ctx_cls is None or fb_cls is None:
+        return processing.run(alg_id, params)
+
+    ctx = ctx_cls()
+    proj = project if project is not None else (proj_cls.instance() if proj_cls is not None else None)
+    if proj is not None and hasattr(ctx, "setProject"):
+        ctx.setProject(proj)
+
+    fb = fb_cls()
+    if hasattr(fb, "progressChanged"):
+        def _check_cancel(_prog: float = 0.0) -> None:
+            if is_run_cancelled() and hasattr(fb, "cancel"):
+                fb.cancel()
+        try:
+            fb.progressChanged.connect(_check_cancel)
+        except Exception:
+            logging.getLogger("geo_copilot").debug("Feedback signal hook skipped in %s", __name__)
+
+    res = processing.run(alg_id, params, context=ctx, feedback=fb)
+    if is_run_cancelled():
+        raise RuntimeError(f"Processing `{alg_id}` cancelled by user.")
+
+    if isinstance(res, dict) and hasattr(ctx, "temporaryLayerStore"):
+        tstore = ctx.temporaryLayerStore()
+        if tstore is not None and hasattr(tstore, "takeMapLayer"):
+            for val in res.values():
+                if map_lyr_cls is not None and isinstance(val, map_lyr_cls):
+                    try:
+                        tstore.takeMapLayer(val)
+                    except Exception:
+                        logging.getLogger("geo_copilot").debug("takeMapLayer skipped in %s", __name__)
+    return res
+
 
 def is_main_qt_thread() -> bool:
     """Returns True ONLY when executing on the main Python / Qt GUI thread."""
@@ -51,7 +197,7 @@ def is_main_qt_thread() -> bool:
         if app is not None and hasattr(app, "thread") and hasattr(QThread, "currentThread"):
             return QThread.currentThread() == app.thread()
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 54)
     return True
 
 
@@ -102,7 +248,7 @@ def qgs_field(name: str, kind: str = "string", length: int = 0, prec: int = 0):
             try:
                 return QgsField(name, mt_val, type_name, length, prec)
             except TypeError:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 105)
 
     from qgis.PyQt.QtCore import QVariant
     v_owner = getattr(QVariant, "Type", QVariant)
@@ -133,14 +279,14 @@ def is_vector_layer(layer: Any) -> bool:
             if hasattr(lt_enum, "Raster") and ltype == lt_enum.Raster:
                 return False
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 136)
     try:
         from qgis.core import QgsMapLayer
         vec_t = qt_enum(QgsMapLayer, "LayerType.VectorLayer", "VectorLayer")
         if vec_t is not None and ltype == vec_t:
             return True
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 143)
     return int(ltype) == 0 if isinstance(ltype, int) else False
 
 
@@ -158,14 +304,14 @@ def is_raster_layer(layer: Any) -> bool:
             if hasattr(lt_enum, "Vector") and ltype == lt_enum.Vector:
                 return False
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 161)
     try:
         from qgis.core import QgsMapLayer
         ras_t = qt_enum(QgsMapLayer, "LayerType.RasterLayer", "RasterLayer")
         if ras_t is not None and ltype == ras_t:
             return True
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 168)
     return int(ltype) == 1 if isinstance(ltype, int) else False
 
 
@@ -178,13 +324,13 @@ def clean_attr_value(val: Any) -> Any:
         if val == _QGIS_NULL:
             return None
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 181)
     if hasattr(val, "isNull") and callable(getattr(val, "isNull", None)):
         try:
             if val.isNull():
                 return None
         except Exception:
-            pass
+            logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 187)
     if str(type(val)).endswith("QVariant'>") and not val:
         return None
     return val
@@ -198,7 +344,7 @@ def qgis_layout_mm_unit() -> Any:
         if lu is not None and hasattr(lu, "Millimeters"):
             return lu.Millimeters
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 201)
     from qgis.core import QgsUnitTypes
     return qt_enum(QgsUnitTypes, "LayoutUnit.LayoutMillimeters", "LayoutMillimeters")
 
@@ -211,7 +357,7 @@ def qgis_no_geometry_flag() -> Any:
         if fr is not None and hasattr(fr, "NoGeometry"):
             return fr.NoGeometry
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 214)
     from qgis.core import QgsFeatureRequest
     return qt_enum(QgsFeatureRequest, "Flag.NoGeometry", "NoGeometry")
 
@@ -224,14 +370,14 @@ def is_vector_export_success(err_code: Any) -> bool:
         if ver is not None and hasattr(ver, "Success"):
             return err_code == ver.Success
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 227)
     try:
         from qgis.core import QgsVectorLayerExporter
         ok_c = qt_enum(QgsVectorLayerExporter, "ExportError.NoError", "NoError")
         if ok_c is not None:
             return err_code == ok_c
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 234)
     return err_code == 0
 
 
@@ -345,6 +491,7 @@ def detach_locked_canvas_layers(target_paths: list[str]) -> list[dict[str, Any]]
         proj = QgsProject.instance()
         if proj is None:
             return []
+        stop_and_wait_canvas_rendering()
         to_remove: list[str] = []
         for lid, lyr in list(proj.mapLayers().items()):
             src = str(lyr.source() or "")
@@ -359,7 +506,7 @@ def detach_locked_canvas_layers(target_paths: list[str]) -> list[dict[str, Any]]
                     lyr.exportNamedStyle(doc)
                     qml_xml = doc.toString()
                 except Exception:
-                    pass
+                    logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 362)
                 detached.append({
                     "name": lyr.name(),
                     "source": src,
@@ -404,11 +551,11 @@ def reattach_canvas_layers(records: list[dict[str, Any]]) -> int:
                         doc.setContent(rec["qml_xml"])
                         lyr.importNamedStyle(doc)
                     except Exception:
-                        pass
+                        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 407)
                 add_layer_cartographic(proj, lyr)
                 restored += 1
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 411)
     return restored
 
 
@@ -522,6 +669,8 @@ def add_layer_cartographic(project: Any, layer: Any, target_group: Any = None) -
       Point (0) -> Line (1) -> Polygon (2) -> Analytical Raster (3) -> Basemap (4) -> Table (5)
     - Newly loaded layer of the same geometry tier is placed ABOVE older layers of that same tier
       (`ch_rank >= new_rank` inserts right before the first same-tier or lower-tier node).
+    - C++ Bridge Safe: inserts/clones the destination node BEFORE removing any existing tree node so
+      `QgsLayerTreeRegistryBridge` NEVER deletes the `QgsMapLayer` from `QgsProject` during repositioning.
     - Non-destructive: never scrambles or unpacks existing `Layer Groups` or existing manual layer arrangements.
     """
     if project is None or layer is None:
@@ -545,34 +694,111 @@ def add_layer_cartographic(project: Any, layer: Any, target_group: Any = None) -
     if grp is None or not hasattr(grp, "children"):
         return None
 
+    existing_node = None
+    existing_parent = None
     was_visible = True
     if root is not None and hasattr(root, "findLayer") and lid is not None:
         existing_node = root.findLayer(lid)
         if existing_node is not None:
             if hasattr(existing_node, "isVisible"):
                 was_visible = bool(existing_node.isVisible())
-            parent_node = existing_node.parent() if hasattr(existing_node, "parent") else grp
-            if parent_node is not None and hasattr(parent_node, "removeChildNode"):
-                parent_node.removeChildNode(existing_node)
+            existing_parent = existing_node.parent() if hasattr(existing_node, "parent") else grp
 
     new_rank = layer_cartographic_rank(layer)
     children = list(grp.children() or [])
-    insert_idx = len(children)
-    for idx, ch in enumerate(children):
+
+    filtered_children = [ch for ch in children if ch is not existing_node]
+    target_pos_filtered = len(filtered_children)
+    for idx, ch in enumerate(filtered_children):
         ch_rank = _tree_node_effective_rank(ch)
         if ch_rank is not None and ch_rank >= new_rank:
-            insert_idx = idx
+            target_pos_filtered = idx
             break
 
+    if existing_node is not None and existing_parent is grp:
+        try:
+            cur_idx = children.index(existing_node)
+        except ValueError:
+            cur_idx = -1
+        if cur_idx == target_pos_filtered:
+            return existing_node
+        insert_idx = target_pos_filtered + (1 if (cur_idx >= 0 and cur_idx < target_pos_filtered) else 0)
+    else:
+        insert_idx = target_pos_filtered
+
+    # CRITICAL: Insert new/cloned node FIRST before removing `existing_node` so QGIS's
+    # `QgsLayerTreeRegistryBridge` never sees zero tree references and deletes the layer.
     node = None
-    if hasattr(grp, "insertLayer"):
+    if existing_node is not None and hasattr(existing_node, "clone") and hasattr(grp, "insertChildNode"):
+        clone = existing_node.clone()
+        grp.insertChildNode(insert_idx, clone)
+        node = clone
+    elif hasattr(grp, "insertLayer"):
         node = grp.insertLayer(insert_idx, layer)
     elif hasattr(grp, "addLayer"):
         node = grp.addLayer(layer)
 
+    if existing_node is not None and existing_parent is not None and hasattr(existing_parent, "removeChildNode"):
+        if node is not None and node is not existing_node:
+            existing_parent.removeChildNode(existing_node)
+
     if not was_visible and node is not None and hasattr(node, "setItemVisibilityChecked"):
         node.setItemVisibilityChecked(False)
     return node
+
+
+def sync_canvas_after_layer_load(
+    layer: Any,
+    *,
+    zoom_if_needed: bool = True,
+    force_zoom: bool = False,
+) -> dict[str, Any]:
+    """
+    Safely refreshes QGIS `mapCanvas` on the Main Qt Thread after loading a layer and zooms to
+    the layer's CRS-transformed extent when requested or when the canvas extent is empty/disjoint.
+    """
+    if not is_main_qt_thread() or layer is None:
+        return {"refreshed": False, "zoomed": False}
+    try:
+        import qgis.utils
+        from qgis.core import QgsProject
+
+        iface = getattr(qgis.utils, "iface", None)
+        mc = iface.mapCanvas() if (iface is not None and hasattr(iface, "mapCanvas")) else None
+        if mc is None:
+            return {"refreshed": False, "zoomed": False}
+
+        zoomed = False
+        ext = layer.extent() if hasattr(layer, "extent") else None
+        if ext is not None and not ext.isNull() and not ext.isEmpty():
+            dst_crs = mc.mapSettings().destinationCrs() if hasattr(mc, "mapSettings") else None
+            lyr_crs = layer.crs() if hasattr(layer, "crs") else None
+            target_ext = ext
+            if lyr_crs is not None and dst_crs is not None and lyr_crs.isValid() and dst_crs.isValid() and lyr_crs != dst_crs:
+                xf = make_coord_transform(lyr_crs, dst_crs, QgsProject.instance())
+                target_ext = xf.transformBoundingBox(ext)
+
+            cur_ext = mc.extent() if hasattr(mc, "extent") else None
+            cur_empty = cur_ext is None or cur_ext.isNull() or cur_ext.isEmpty()
+            cur_disjoint = (
+                not cur_empty
+                and hasattr(cur_ext, "intersects")
+                and not cur_ext.intersects(target_ext)
+            )
+            if force_zoom or (zoom_if_needed and (cur_empty or cur_disjoint)):
+                if hasattr(target_ext, "scale"):
+                    target_ext.scale(1.06)
+                mc.setExtent(target_ext)
+                zoomed = True
+
+        if hasattr(mc, "refreshAllLayers"):
+            mc.refreshAllLayers()
+        elif hasattr(mc, "refresh"):
+            mc.refresh()
+        return {"refreshed": True, "zoomed": zoomed}
+    except Exception:
+        logging.getLogger("geo_copilot").debug("Canvas sync skipped in %s", __name__)
+        return {"refreshed": False, "zoomed": False}
 
 
 def sort_layer_tree_cartographic(group: Any = None, *, recursive: bool = True) -> list[str]:
@@ -642,7 +868,7 @@ def capture_qgis_net_config() -> dict[str, Any]:
                 cred = f"{urllib.parse.quote(p_user)}:{urllib.parse.quote(p_pass)}@" if p_user else ""
                 cfg["proxy_url"] = f"{_HTTP_PROTO}{cred}{p_host}:{p_port}"
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 645)
 
     try:
         from qgis.core import QgsApplication
@@ -655,7 +881,7 @@ def capture_qgis_net_config() -> dict[str, Any]:
                 pems.append(raw_b.decode("ascii", errors="ignore"))
             cfg["ca_pems"] = [p for p in pems if "BEGIN CERTIFICATE" in p]
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 658)
 
     return cfg
 
@@ -667,13 +893,15 @@ def build_qgis_ssl_context(extra_ca_pems: list[str] | None = None) -> ssl.SSLCon
     Thread-safe: only queries `QgsApplication.authManager()` directly when running on the Main Qt Thread.
     """
     ctx = ssl.create_default_context()
+    if hasattr(ssl, "TLSVersion") and hasattr(ctx, "minimum_version"):
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     try:
         import certifi  # type: ignore
         cafile = certifi.where()
         if cafile and os.path.isfile(cafile):
             ctx.load_verify_locations(cafile=cafile)
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 678)
 
     if IS_WINDOWS and hasattr(ssl, "enum_certificates"):
         for store_name in ("ROOT", "CA"):
@@ -685,7 +913,7 @@ def build_qgis_ssl_context(extra_ca_pems: list[str] | None = None) -> ssl.SSLCon
                 if pem_chunks:
                     ctx.load_verify_locations(cadata="\n".join(pem_chunks))
             except Exception:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 690)
 
     pems = list(extra_ca_pems or [])
     if not pems and is_main_qt_thread():
@@ -694,7 +922,7 @@ def build_qgis_ssl_context(extra_ca_pems: list[str] | None = None) -> ssl.SSLCon
         try:
             ctx.load_verify_locations(cadata="\n".join(pems))
         except Exception:
-            pass
+            logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 699)
     return ctx
 
 
@@ -705,6 +933,8 @@ def open_url_with_qgis_net(
 ):
     """Opens an HTTP/HTTPS `urllib.request.Request` safely from ANY thread using pre-captured `net_config`."""
     url_low = req.full_url.lower()
+    if not url_low.startswith((_HTTP_PROTO, _HTTPS_PROTO)):
+        raise ValueError(f"Blocked non-HTTP(S) URL scheme in request: {url_low[:24]}")
     handlers: list[Any] = []
     cfg = net_config if net_config is not None else (capture_qgis_net_config() if is_main_qt_thread() else {})
 

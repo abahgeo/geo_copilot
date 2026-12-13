@@ -9,13 +9,15 @@ Permission Approval Cards, and `ask_user` Cards (`ui/chat_widgets.py`).
 
 from __future__ import annotations
 
+import logging
+
 import base64
 import html
 import json
 import re
 from typing import Any
 
-from qgis.PyQt.QtCore import Qt, pyqtSignal
+from qgis.PyQt.QtCore import QTimer, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QGuiApplication, QPixmap
 from qgis.PyQt.QtWidgets import (
     QFrame,
@@ -344,6 +346,7 @@ class AssistantMessageCard(QFrame):
         self.setObjectName("AssistantCard")
         self._palette = palette
         self._raw_text = ""
+        self._render_pending = False
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 10, 12, 10)
@@ -439,15 +442,32 @@ class AssistantMessageCard(QFrame):
         try:
             self._body.setSelection(0, len(self._body.text()))
         except Exception:
-            pass
+            logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 442)
+
+    def _fast_streaming_preview(self) -> str:
+        txt = self._raw_text
+        idx_open = txt.lower().find("<next_actions")
+        if idx_open != -1:
+            txt = txt[:idx_open]
+        return txt.lstrip()
+
+    def _flush_streaming_render(self) -> None:
+        self._render_pending = False
+        # Guard Qt QWidgetTextControl C++ cursor/frame crash: skip mid-stream DOM replacement while user is selecting text!
+        if hasattr(self._body, "hasSelectedText") and self._body.hasSelectedText():
+            return
+        preview_txt = self._fast_streaming_preview()
+        self._body.setText(markdown_to_html(preview_txt, self._palette))
 
     def append_delta(self, delta: str) -> None:
         self._raw_text += str(delta or "")
-        live_clean = scrub_ai_slop(self._raw_text, is_streaming=True)
-        self._body.setText(markdown_to_html(live_clean, self._palette))
+        if not self._render_pending:
+            self._render_pending = True
+            QTimer.singleShot(35, self._flush_streaming_render)
 
     def set_markdown(self, md: str) -> None:
         self._raw_text = str(md or "")
+        self._render_pending = False
         clean = scrub_ai_slop(self._raw_text, is_streaming=False)
         self._body.setText(markdown_to_html(clean, self._palette))
 
@@ -476,6 +496,7 @@ class AssistantMessageCard(QFrame):
         self._chips_host.setVisible(self._chips_lay.count() > 0)
 
     def finalize_response(self, cleaned_md: str, chips: list[dict[str, str]], status: str, stats: dict[str, Any]) -> None:
+        self._render_pending = False
         if cleaned_md:
             self._raw_text = cleaned_md
             self._body.setText(markdown_to_html(cleaned_md, self._palette))
@@ -494,17 +515,22 @@ class AssistantMessageCard(QFrame):
             parts.append(f"{in_t + out_t:,} tokens ({in_t:,} in · {out_t:,} out)")
         if status == "step_limit_reached":
             parts.append("batas step tercapai")
+        elif status == "incomplete":
+            parts.append("BELUM SELESAI")
         elif status and status != "done":
             parts.append(status)
         if parts:
             self._meta.setText(" · ".join(parts))
+            if status in ("incomplete", "failed"):
+                self._meta.setStyleSheet("color: #DC2626; font-weight: 600;")
             self._meta.setVisible(True)
 
 
 class ToolExecutionCard(QFrame):
     """
-    Human-readable geospatial process card with crisp non-emoji Qt status badges (`●` / `✓` / `!`),
-    inline map preview, and full technical `Tool: <name>` + JSON/code inside `Details`.
+    Minimalist human-readable geospatial activity card with crisp non-emoji Qt status badges
+    (`●` running / `✓` completed / `!` needs attention), compact outcome badge, and optional
+    inline map snapshot — zero `Details` button or raw JSON/code dump clutter.
     """
 
     quote_requested = pyqtSignal(object)
@@ -525,46 +551,37 @@ class ToolExecutionCard(QFrame):
         self._palette = palette
         self._lang = lang or "id"
         self._human_label = humanize_tool_call(tool_name, self._args, lang=self._lang)
+        self._plain_activity_text = self._human_label
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 7, 10, 7)
-        lay.setSpacing(6)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(5)
 
         hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(8)
+
         self._badge = QLabel("●", self)
         if hasattr(self._badge, "setStyleSheet"):
             self._badge.setStyleSheet(f"color:{palette.accent};font-weight:700;")
         hdr.addWidget(self._badge)
 
         self._title = QLabel(f"<b>{html.escape(self._human_label)}</b>", self)
-        if hasattr(self._title, "setToolTip"):
-            self._title.setToolTip(f"Tool teknis: {tool_name}")
         self._title.setWordWrap(True)
+        sel_flag = qt_enum(Qt, "TextInteractionFlag.TextSelectableByMouse", "TextSelectableByMouse")
+        if sel_flag is not None and hasattr(self._title, "setTextInteractionFlags"):
+            self._title.setTextInteractionFlags(sel_flag)
+        ctx_pol = qt_enum(Qt, "ContextMenuPolicy.CustomContextMenu", "CustomContextMenu")
+        if ctx_pol is not None and hasattr(self._title, "setContextMenuPolicy"):
+            self._title.setContextMenuPolicy(ctx_pol)
+        if hasattr(self._title, "customContextMenuRequested"):
+            self._title.customContextMenuRequested.connect(self._show_activity_context_menu)
         hdr.addWidget(self._title, 1)
-
-        self._btn_toggle = QPushButton("Details", self)
-        self._btn_toggle.setCheckable(True)
-        self._btn_toggle.toggled.connect(self._on_toggle)
-        hdr.addWidget(self._btn_toggle)
         lay.addLayout(hdr)
 
         self._img_lbl = QLabel(self)
         self._img_lbl.setVisible(False)
         lay.addWidget(self._img_lbl)
-
-        self._details = QPlainTextEdit(self)
-        self._details.setReadOnly(True)
-        self._details.setMaximumHeight(190)
-        self._details.setVisible(False)
-        self._details.setPlainText(
-            f"Tool: {self._tool_name}\nArguments:\n" + json.dumps(self._args, indent=2, ensure_ascii=False, default=str)
-        )
-        ctx_pol = qt_enum(Qt, "ContextMenuPolicy.CustomContextMenu", "CustomContextMenu")
-        if ctx_pol is not None and hasattr(self._details, "setContextMenuPolicy"):
-            self._details.setContextMenuPolicy(ctx_pol)
-        if hasattr(self._details, "customContextMenuRequested"):
-            self._details.customContextMenuRequested.connect(self._show_details_context_menu)
-        lay.addWidget(self._details)
 
     @property
     def human_label(self) -> str:
@@ -572,67 +589,32 @@ class ToolExecutionCard(QFrame):
 
     @property
     def source_label(self) -> str:
-        return f"Tool: {self._tool_name}"
+        return "Aktivitas" if self._lang == "id" else "Activity"
 
     def current_quote_payload(self) -> dict[str, str]:
-        """Returns a quote payload if text is currently highlighted inside this tool's `Details` pane."""
-        if hasattr(self._details, "isVisible") and not self._details.isVisible():
-            return {}
-        if hasattr(self._details, "textCursor"):
-            cur = self._details.textCursor()
-            if cur is not None and hasattr(cur, "selectedText"):
-                sel = clean_qt_selection(cur.selectedText())
-                if sel:
-                    return build_quote_payload(sel, self._details.toPlainText(), self.source_label)
+        """Returns a quote payload if the user highlighted text on this activity line."""
+        if hasattr(self._title, "hasSelectedText") and self._title.hasSelectedText():
+            sel = clean_qt_selection(self._title.selectedText())
+            if sel:
+                return build_quote_payload(sel, self._plain_activity_text, self.source_label)
         return {}
 
-    def _show_details_context_menu(self, pos: Any) -> None:
-        sel_raw = ""
-        if hasattr(self._details, "textCursor"):
-            cur = self._details.textCursor()
-            if cur is not None and hasattr(cur, "selectedText"):
-                sel_raw = clean_qt_selection(cur.selectedText())
-        full_txt = self._details.toPlainText() if hasattr(self._details, "toPlainText") else ""
+    def _show_activity_context_menu(self, pos: Any) -> None:
+        sel_raw = clean_qt_selection(self._title.selectedText()) if hasattr(self._title, "selectedText") else ""
+        target_txt = sel_raw or self._plain_activity_text
+        payload = build_quote_payload(target_txt, self._plain_activity_text, self.source_label)
 
         menu = QMenu(self)
-        if sel_raw:
-            payload = build_quote_payload(sel_raw, full_txt, self.source_label)
-            act_quote = menu.addAction("❝  Quote ke Input")
-            act_quote.triggered.connect(lambda _c=False, p=payload: self.quote_requested.emit(p))
-
-            act_exec = menu.addAction("▸  Kerjakan Ini")
-            act_exec.triggered.connect(lambda _c=False, p=payload: self.act_on_selection_requested.emit(p))
-        else:
-            card_payload = build_quote_payload(full_txt[:MAX_QUOTE_CHARS], full_txt, self.source_label)
-            act_quote_all = menu.addAction("❝  Quote Output Tool ke Input")
-            act_quote_all.setEnabled(bool(card_payload))
-            act_quote_all.triggered.connect(lambda _c=False, p=card_payload: self.quote_requested.emit(p))
-
-            act_exec_dis = menu.addAction("▸  Kerjakan Ini (blok teks dulu)")
-            act_exec_dis.setEnabled(False)
-
-        menu.addSeparator()
+        act_quote = menu.addAction("❝  Quote Aktivitas ke Input")
+        act_quote.setEnabled(bool(payload))
+        act_quote.triggered.connect(lambda _c=False, p=payload: self.quote_requested.emit(p))
 
         act_copy = menu.addAction("Copy")
-        act_copy.setEnabled(bool(sel_raw))
-        act_copy.triggered.connect(lambda _c=False, t=sel_raw: _copy_to_clipboard(t))
+        act_copy.setEnabled(bool(target_txt))
+        act_copy.triggered.connect(lambda _c=False, t=target_txt: _copy_to_clipboard(t))
 
-        act_copy_all = menu.addAction("Copy Semua Detail Tool")
-        act_copy_all.setEnabled(bool(full_txt))
-        act_copy_all.triggered.connect(lambda _c=False, t=full_txt: _copy_to_clipboard(t))
-
-        if hasattr(self._details, "selectAll"):
-            menu.addSeparator()
-            act_sel_all = menu.addAction("Select All")
-            act_sel_all.triggered.connect(self._details.selectAll)
-
-        vp = self._details.viewport() if hasattr(self._details, "viewport") else self._details
-        global_pos = vp.mapToGlobal(pos) if hasattr(vp, "mapToGlobal") else pos
+        global_pos = self._title.mapToGlobal(pos) if hasattr(self._title, "mapToGlobal") else pos
         _exec_context_menu(menu, global_pos)
-
-    def _on_toggle(self, expanded: bool) -> None:
-        self._details.setVisible(expanded)
-        self._btn_toggle.setText("Hide" if expanded else "Details")
 
     def mark_finished(self, result: Any) -> None:
         is_err = isinstance(result, dict) and bool(result.get("_error"))
@@ -643,10 +625,13 @@ class ToolExecutionCard(QFrame):
 
         outcome_suffix = summarize_tool_outcome(result, lang=self._lang)
         if outcome_suffix:
+            self._plain_activity_text = f"{self._human_label} · {outcome_suffix}"
             self._title.setText(
                 f"<b>{html.escape(self._human_label)}</b> "
                 f"<span style='color:{self._palette.text_muted};font-size:11.5px;'>· {html.escape(outcome_suffix)}</span>"
             )
+        else:
+            self._plain_activity_text = self._human_label
 
         if isinstance(result, dict):
             b64_raw = str(result.get("image_base64") or result.get("png_base64") or "").strip()
@@ -664,21 +649,7 @@ class ToolExecutionCard(QFrame):
                         self._img_lbl.setPixmap(pm)
                         self._img_lbl.setVisible(True)
                 except Exception:
-                    pass
-
-        safe_res = scrub_payload(result)
-        if isinstance(safe_res, dict):
-            safe_res = {
-                k: (f"[{len(str(v))} base64 chars]" if k in ("image_base64", "png_base64") and len(str(v)) > 200 else v)
-                for k, v in safe_res.items()
-            }
-        txt = (
-            f"Tool: {self._tool_name}\nArguments:\n"
-            + json.dumps(self._args, indent=2, ensure_ascii=False, default=str)
-            + "\n\nResult:\n"
-            + scrub_secrets(json.dumps(safe_res, indent=2, ensure_ascii=False, default=str)[:8000])
-        )
-        self._details.setPlainText(txt)
+                    logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 627)
 
 
 class ApprovalRequestCard(QFrame):
@@ -706,18 +677,11 @@ class ApprovalRequestCard(QFrame):
 
         hdr_prefix = "Konfirmasi Izin" if (lang or "id") == "id" else "Permission Required"
         lbl = QLabel(
-            f"<b>{hdr_prefix} ({html.escape(danger.upper())})</b> — {html.escape(human_lbl)} "
-            f"<span style='font-size:11px;'>(<code>{html.escape(tool_name)}</code>)</span>?",
+            f"<b>{hdr_prefix}</b> — {html.escape(human_lbl)}?",
             self,
         )
         lbl.setWordWrap(True)
         lay.addWidget(lbl)
-
-        preview = QPlainTextEdit(self)
-        preview.setReadOnly(True)
-        preview.setMaximumHeight(95)
-        preview.setPlainText(json.dumps(scrub_payload(args or {}), indent=2, ensure_ascii=False, default=str)[:2000])
-        lay.addWidget(preview)
 
         btns = QHBoxLayout()
         self._b_once = QPushButton("Allow Once", self)

@@ -7,6 +7,8 @@ Compatible with PyQt5 (QGIS 3.28-3.44) and PyQt6 (QGIS 4.0+) across Windows 10/1
 
 from __future__ import annotations
 
+import logging
+
 from dataclasses import dataclass
 
 from qgis.PyQt.QtCore import QPointF, QRectF, Qt
@@ -92,7 +94,7 @@ def detect_qgis_theme() -> ThemePalette:
             if lum < 132:
                 return DARK_THEME
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 95)
     return LIGHT_THEME
 
 

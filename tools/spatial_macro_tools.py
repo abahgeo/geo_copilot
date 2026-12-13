@@ -12,6 +12,8 @@ Fixes all Windows & Qt6 edge cases:
 
 from __future__ import annotations
 
+import logging
+
 import datetime
 import json
 import math
@@ -23,14 +25,18 @@ from qgis.PyQt.QtGui import QColor
 
 from ..core.compat import (
     add_layer_cartographic,
+    build_no_geom_request,
     clean_attr_value,
     detach_locked_canvas_layers,
+    fast_feature_count,
     is_raster_layer,
+    is_run_cancelled,
     is_vector_layer,
     make_coord_transform,
     qgs_field,
     reattach_canvas_layers,
     release_qgis_handle,
+    run_processing_safe,
     sanitize_windows_filename,
     sort_layer_tree_cartographic,
     to_sqlite_ro_uri,
@@ -117,8 +123,8 @@ def _plan_spatial_workflow(args: dict[str, Any], settings: SettingsStore | None 
             "is_geographic_degrees": bool(lyr.crs().isValid() and lyr.crs().isGeographic()),
         }
         if hasattr(lyr, "featureCount"):
-            fc = int(lyr.featureCount())
-            row["features"] = fc
+            fc = fast_feature_count(lyr)
+            row["features"] = fc if fc is not None else "remote_stream"
             if fc == 0:
                 blockers.append(f"Layer '{lyr.name()}' has 0 features.")
             fnames = [f.name() for f in lyr.fields()]
@@ -193,7 +199,6 @@ def _plan_spatial_workflow(args: dict[str, Any], settings: SettingsStore | None 
 
 
 def _prepare_clean_layer(args: dict[str, Any]) -> dict[str, Any]:
-    import processing
     from qgis.core import QgsCoordinateReferenceSystem, QgsDistanceArea, QgsProject, QgsWkbTypes
 
     lyr = resolve_qgis_layer(str(args.get("layer") or ""))
@@ -201,23 +206,29 @@ def _prepare_clean_layer(args: dict[str, Any]) -> dict[str, Any]:
         return tool_error("Source vector layer not found.", code="LAYER_NOT_FOUND")
 
     proj = QgsProject.instance()
-    in_count = int(lyr.featureCount())
+    fc_fast = fast_feature_count(lyr)
+    in_count = fc_fast if fc_fast is not None else -1
     inv_cnt, null_cnt = 0, 0
-    for feat in lyr.getFeatures():
-        g = feat.geometry()
-        if g is None or g.isNull() or g.isEmpty():
-            null_cnt += 1
-        elif not g.isGeosValid():
-            inv_cnt += 1
+    # Cap Python GEOS pre-scan to <= 12,000 features; larger datasets go straight to compiled C++ fixgeometries!
+    run_cpp_direct = in_count < 0 or in_count > 12000
+    if not run_cpp_direct:
+        for idx_f, feat in enumerate(lyr.getFeatures()):
+            if (idx_f & 255) == 0 and is_run_cancelled():
+                return tool_error("Layer preparation cancelled by user.", code="CANCELLED")
+            g = feat.geometry()
+            if g is None or g.isNull() or g.isEmpty():
+                null_cnt += 1
+            elif not g.isGeosValid():
+                inv_cnt += 1
 
     work = lyr
     steps_done: list[str] = []
-    if bool(args.get("fix_geometries", True)) and inv_cnt > 0:
-        work = processing.run("native:fixgeometries", {"INPUT": work, "METHOD": 1, "OUTPUT": "memory:"})["OUTPUT"]
-        steps_done.append(f"Repaired {inv_cnt} invalid GEOS geometries.")
-    if bool(args.get("drop_null_geometries", True)) and null_cnt > 0:
-        work = processing.run("native:removenullgeometries", {"INPUT": work, "REMOVE_EMPTY": True, "OUTPUT": "memory:"})["OUTPUT"]
-        steps_done.append(f"Removed {null_cnt} null/empty geometries.")
+    if bool(args.get("fix_geometries", True)) and (run_cpp_direct or inv_cnt > 0):
+        work = run_processing_safe("native:fixgeometries", {"INPUT": work, "METHOD": 1, "OUTPUT": "memory:"}, project=proj)["OUTPUT"]
+        steps_done.append("Repaired invalid GEOS geometries via C++ engine." if run_cpp_direct else f"Repaired {inv_cnt} invalid GEOS geometries.")
+    if bool(args.get("drop_null_geometries", True)) and (run_cpp_direct or null_cnt > 0):
+        work = run_processing_safe("native:removenullgeometries", {"INPUT": work, "REMOVE_EMPTY": True, "OUTPUT": "memory:"}, project=proj)["OUTPUT"]
+        steps_done.append("Removed null/empty geometries." if run_cpp_direct else f"Removed {null_cnt} null/empty geometries.")
 
     raw_crs = str(args.get("target_crs") or "auto").strip()
     crs_rec: dict[str, Any] = {}
@@ -238,7 +249,7 @@ def _prepare_clean_layer(args: dict[str, Any]) -> dict[str, Any]:
         return tool_error(f"Invalid target CRS '{target_auth}'.")
 
     if work.crs() != tcrs or work is lyr:
-        work = processing.run("native:reprojectlayer", {"INPUT": work, "TARGET_CRS": tcrs, "OUTPUT": "memory:"})["OUTPUT"]
+        work = run_processing_safe("native:reprojectlayer", {"INPUT": work, "TARGET_CRS": tcrs, "OUTPUT": "memory:"}, project=proj)["OUTPUT"]
         if lyr.crs() != tcrs:
             steps_done.append(f"Reprojected from {lyr.crs().authid()} to {tcrs.authid()}.")
 
@@ -280,20 +291,21 @@ def _prepare_clean_layer(args: dict[str, Any]) -> dict[str, Any]:
             steps_done.append(f"Added ellipsoidal {added_flds} via QgsDistanceArea.")
 
     try:
-        processing.run("native:createspatialindex", {"INPUT": work})
+        run_processing_safe("native:createspatialindex", {"INPUT": work}, project=proj)
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 285)
 
     work.setName(str(args.get("output_name") or f"{lyr.name()}_clean").strip())
     add_layer_cartographic(proj, work)
+    out_fc = int(work.featureCount())
     return {
         "status": "ok",
         "output_layer": work.name(),
         "output_layer_id": work.id(),
         "crs": work.crs().authid(),
         "crs_recommendation": crs_rec,
-        "input_features": in_count,
-        "output_features": int(work.featureCount()),
+        "input_features": in_count if in_count >= 0 else out_fc,
+        "output_features": out_fc,
         "invalid_geometries_repaired": inv_cnt,
         "added_geodesic_fields": added_flds,
         "steps_executed": steps_done,
@@ -301,7 +313,6 @@ def _prepare_clean_layer(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _spatial_aggregate_smart(args: dict[str, Any]) -> dict[str, Any]:
-    import processing
     from qgis.core import QgsFeature, QgsGeometry, QgsProject, QgsSpatialIndex, QgsWkbTypes
 
     mode = str(args.get("mode") or "spatial_join").strip().lower()
@@ -314,13 +325,13 @@ def _spatial_aggregate_smart(args: dict[str, Any]) -> dict[str, Any]:
 
     if mode == "dissolve":
         g_fields = [f for f in (args.get("group_fields") or []) if target_lyr.fields().indexFromName(str(f)) >= 0]
-        zone_lyr = processing.run("native:dissolve", {"INPUT": target_lyr, "FIELD": g_fields, "OUTPUT": "memory:"})["OUTPUT"]
+        zone_lyr = run_processing_safe("native:dissolve", {"INPUT": target_lyr, "FIELD": g_fields, "OUTPUT": "memory:"}, project=proj)["OUTPUT"]
         join_lyr = target_lyr
     else:
         join_lyr = resolve_qgis_layer(str(args.get("join_layer") or ""))
         if join_lyr is None:
             return tool_error("Join layer not found for spatial_join mode.", code="LAYER_NOT_FOUND")
-        zone_lyr = processing.run("native:reprojectlayer", {"INPUT": target_lyr, "TARGET_CRS": target_lyr.crs(), "OUTPUT": "memory:"})["OUTPUT"]
+        zone_lyr = run_processing_safe("native:reprojectlayer", {"INPUT": target_lyr, "TARGET_CRS": target_lyr.crs(), "OUTPUT": "memory:"}, project=proj)["OUTPUT"]
 
     req_f = [str(x).strip() for x in (args.get("fields") or []) if str(x).strip()]
     num_f = [
@@ -361,7 +372,7 @@ def _spatial_aggregate_smart(args: dict[str, Any]) -> dict[str, Any]:
                 try:
                     vals[col] = float(rv)
                 except (TypeError, ValueError):
-                    pass
+                    logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 364)
         rid = len(j_recs)
         j_recs.append((rid, jg, vals))
         bf = QgsFeature(rid)
@@ -485,22 +496,29 @@ def _apply_cartographic_theme(args: dict[str, Any]) -> dict[str, Any]:
     if idx_f < 0:
         return tool_error(f"Field '{field}' not found on '{lyr.name()}'.")
 
+    base_sym = QgsSymbol.defaultSymbol(lyr.geometryType())
+    if base_sym is None:
+        return tool_error(f"Layer '{lyr.name()}' is an attribute-only table without renderable geometry.")
+
     fld = QgsField(flds.field(idx_f))
+    req_attr = build_no_geom_request([idx_f])
     scheme = str(args.get("scheme") or "auto").strip().lower()
     n_cls = max(3, min(9, int(args.get("classes") or 5)))
     pal_req = str(args.get("palette") or "auto").strip()
 
     if fld.isNumeric() and scheme != "categorized":
         vals = []
-        for feat in lyr.getFeatures():
-            v = clean_attr_value(feat[field])
+        for r_i, feat in enumerate(lyr.getFeatures(req_attr)):
+            if (r_i & 1023) == 0 and is_run_cancelled():
+                return tool_error("Symbology classification cancelled by user.", code="CANCELLED")
+            v = clean_attr_value(feat[idx_f])
             if v is not None:
                 try:
                     fv = float(v)
                     if math.isfinite(fv):
                         vals.append(fv)
                 except (TypeError, ValueError):
-                    pass
+                    logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 503)
         if not vals:
             return tool_error(f"Numeric field '{field}' has no finite values.")
         vals.sort()
@@ -518,7 +536,7 @@ def _apply_cartographic_theme(args: dict[str, Any]) -> dict[str, Any]:
             QgsClassificationQuantile() if method == "quantile"
             else (QgsClassificationEqualInterval() if method == "equal_interval" else QgsClassificationJenks())
         )
-        rend.setSourceSymbol(QgsSymbol.defaultSymbol(lyr.geometryType()))
+        rend.setSourceSymbol(base_sym.clone())
         rend.updateClasses(lyr, eff_n)
         for i, rng in enumerate(rend.ranges()):
             if i < len(colors):
@@ -532,8 +550,10 @@ def _apply_cartographic_theme(args: dict[str, Any]) -> dict[str, Any]:
         pal = pal_req if pal_req in COLORBREWER_PALETTES else "Set2"
         base_hex = COLORBREWER_PALETTES[pal]
         uniq, seen = [], set()
-        for feat in lyr.getFeatures():
-            v = clean_attr_value(feat[field])
+        for r_i, feat in enumerate(lyr.getFeatures(req_attr)):
+            if (r_i & 1023) == 0 and is_run_cancelled():
+                return tool_error("Symbology classification cancelled by user.", code="CANCELLED")
+            v = clean_attr_value(feat[idx_f])
             if v is not None and str(v) not in seen:
                 seen.add(str(v))
                 uniq.append(v)
@@ -541,7 +561,7 @@ def _apply_cartographic_theme(args: dict[str, Any]) -> dict[str, Any]:
                     break
         cats = []
         for i, v in enumerate(uniq):
-            s = QgsSymbol.defaultSymbol(lyr.geometryType())
+            s = base_sym.clone()
             s.setColor(QColor(base_hex[i % len(base_hex)]))
             cats.append(QgsRendererCategory(v, s, str(v)))
         lyr.setRenderer(QgsCategorizedSymbolRenderer(field, cats))
@@ -612,7 +632,7 @@ def _export_ogc_geopackage_bundle(args: dict[str, Any], settings: SettingsStore)
             try:
                 os.remove(resolved_path)
             except OSError:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 615)
 
         for idx, ref in enumerate(refs):
             lyr = resolve_qgis_layer(ref)
@@ -622,13 +642,22 @@ def _export_ogc_geopackage_bundle(args: dict[str, Any], settings: SettingsStore)
             safe_stem = sanitize_windows_filename(lyr.name(), fallback=f"layer_{idx+1}")
             tbl = "".join(c if (c.isalnum() or c == "_") else "_" for c in safe_stem).strip("_").lower() or f"layer_{idx+1}"
 
-            tot, inv, emp = int(lyr.featureCount()), 0, 0
+            fc_fast = fast_feature_count(lyr)
+            tot = fc_fast if fc_fast is not None else 0
+            inv, emp, sampled_n = 0, 0, 0
             for feat in lyr.getFeatures():
+                if (sampled_n & 255) == 0 and is_run_cancelled():
+                    return tool_error("GeoPackage export cancelled by user.", code="CANCELLED")
                 g = feat.geometry()
                 if g is None or g.isEmpty():
                     emp += 1
                 elif not g.isGeosValid():
                     inv += 1
+                sampled_n += 1
+                if sampled_n >= 10000:
+                    break
+            if tot <= 0:
+                tot = sampled_n
 
             opts = QgsVectorFileWriter.SaveVectorOptions()
             opts.driverName = "GPKG"
@@ -657,21 +686,20 @@ def _export_ogc_geopackage_bundle(args: dict[str, Any], settings: SettingsStore)
                     gpkg_lyr.saveStyleToDatabase(tbl, "Default Geo Copilot Style (QML + OGC SLD)", True, "")
                     st_ok = True
                 except Exception:
-                    pass
+                    logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 660)
                 try:
                     md = QgsLayerMetadata()
                     md.setTitle(lyr.name())
                     md.setAbstract(
-                        f"ISO 19157-1 Quality — Completeness: {tot - emp}/{tot}; "
-                        f"Topological Validity (OGC SFA): {tot - emp - inv}/{max(1, tot - emp)}; CRS: {out_crs.authid()}."
+                        f"ISO 19157-1 Quality (sampled {sampled_n}/{tot}) — Completeness: {sampled_n - emp}/{sampled_n}; "
+                        f"Topological Validity (OGC SFA): {sampled_n - emp - inv}/{max(1, sampled_n - emp)}; CRS: {out_crs.authid()}."
                     )
                     md.setHistory([f"[{datetime.datetime.now(datetime.timezone.utc).isoformat()}] {lineage}"])
                     gpkg_lyr.setMetadata(md)
                     gpkg_lyr.saveDefaultMetadata()
                     md_ok = True
                 except Exception:
-                    pass
-            # Release OGR C++ handle immediately before SQLite inspection on Windows NTFS!
+                    logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 673)
             del gpkg_lyr
             release_qgis_handle()
 
@@ -680,18 +708,26 @@ def _export_ogc_geopackage_bundle(args: dict[str, Any], settings: SettingsStore)
                 "source_layer": lyr.name(),
                 "crs": out_crs.authid(),
                 "features": tot,
-                "iso19157_valid_geometries": tot - emp - inv,
+                "iso19157_sampled": sampled_n,
+                "iso19157_valid_in_sample": sampled_n - emp - inv,
                 "embedded_qml_and_ogc_sld": st_ok,
                 "embedded_iso19157_metadata": md_ok,
             })
 
-        # Windows-safe RFC 8089 SQLite read-only URI (`file:///C:/.../file.gpkg?mode=ro`)
-        ogc_audit = {"gpkg_contents": False, "gpkg_geometry_columns": False, "rtree_indexes": []}
+        # OGC GeoPackage 1.4 Core + R-Tree + SLD Style Table Compliance Verification (`?mode=ro`)
+        ogc_audit = {
+            "gpkg_spatial_ref_sys": False,
+            "gpkg_contents": False,
+            "gpkg_geometry_columns": False,
+            "layer_styles_table": False,
+            "rtree_indexes": [],
+        }
         try:
             ro_uri = to_sqlite_ro_uri(resolved_path)
             conn = sqlite3.connect(ro_uri, uri=True)
             try:
                 tbls = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+                ogc_audit["gpkg_spatial_ref_sys"] = "gpkg_spatial_ref_sys" in tbls
                 ogc_audit["gpkg_contents"] = "gpkg_contents" in tbls
                 ogc_audit["gpkg_geometry_columns"] = "gpkg_geometry_columns" in tbls
                 ogc_audit["layer_styles_table"] = "layer_styles" in tbls
@@ -699,7 +735,7 @@ def _export_ogc_geopackage_bundle(args: dict[str, Any], settings: SettingsStore)
             finally:
                 conn.close()
         except Exception:
-            pass
+            logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 702)
     finally:
         reattach_canvas_layers(detached)
 
@@ -749,7 +785,7 @@ def _audit_cartography_and_quality(args: dict[str, Any], settings: SettingsStore
                 "axis_warning": detect_swapped_lat_lon(*wb) if wb else None,
             })
     except Exception:
-        pass
+        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 752)
 
     lesson = str(args.get("record_project_lesson") or "").strip()
     if lesson:

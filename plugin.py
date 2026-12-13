@@ -10,6 +10,8 @@ Integrates `Geo Copilot` into QGIS 3.28 - 4.99 (PyQt5 & PyQt6) across Windows 10
 
 from __future__ import annotations
 
+import logging
+
 import os
 from typing import Any
 
@@ -180,19 +182,19 @@ class GeoCopilotPlugin:
             try:
                 self.iface.deregisterLocatorFilter(self.locator_filter)
             except Exception:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 183)
             self.locator_filter = None
 
         if self.dock is not None:
             try:
-                self.dock.session.cancel_run()
+                self.dock.shutdown_dock()
             except Exception:
-                pass
+                logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 190)
             if self.iface is not None:
                 try:
                     self.iface.removeDockWidget(self.dock)
                 except Exception:
-                    pass
+                    logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 195)
             self.dock.deleteLater()
             self.dock = None
 
@@ -202,7 +204,7 @@ class GeoCopilotPlugin:
                     try:
                         self.iface.removePluginMenu(self.MENU_NAME, act)
                     except Exception:
-                        pass
+                        logging.getLogger("geo_copilot").debug("Handled non-fatal fallback in %s:%d", __name__, 205)
 
         if self.toolbar is not None:
             self.toolbar.deleteLater()

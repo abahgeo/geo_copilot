@@ -12,9 +12,12 @@ from typing import Any
 from ..core.compat import (
     CARTOGRAPHIC_TIER_NAMES,
     add_layer_cartographic,
+    build_no_geom_request,
     clean_attr_value,
     detach_locked_canvas_layers,
+    fast_feature_count,
     is_raster_layer,
+    is_run_cancelled,
     is_vector_layer,
     layer_cartographic_rank,
     make_coord_transform,
@@ -22,6 +25,8 @@ from ..core.compat import (
     reattach_canvas_layers,
     sanitize_windows_filename,
     sort_layer_tree_cartographic,
+    stop_and_wait_canvas_rendering,
+    sync_canvas_after_layer_load,
 )
 from ..core.spatial_harness import layer_wgs84_bounds, resolve_qgis_layer
 from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
@@ -74,8 +79,9 @@ def collect_live_project_context() -> dict[str, Any]:
             if is_vector_layer(lyr):
                 row["kind"] = "vector"
                 row["geometry"] = QgsWkbTypes.geometryDisplayString(lyr.geometryType())
-                row["features"] = int(lyr.featureCount())
-                row["selected"] = int(lyr.selectedFeatureCount())
+                fc_fast = fast_feature_count(lyr)
+                row["features"] = fc_fast if fc_fast is not None else "remote_stream"
+                row["selected"] = int(lyr.selectedFeatureCount()) if hasattr(lyr, "selectedFeatureCount") else 0
                 row["fields"] = [f.name() for f in lyr.fields()][:25]
             elif is_raster_layer(lyr):
                 row["kind"] = "raster"
@@ -136,8 +142,9 @@ def _get_layer_info(args: dict[str, Any]) -> dict[str, Any]:
         info["kind"] = "vector"
         info["geometry_type"] = QgsWkbTypes.geometryDisplayString(lyr.geometryType())
         info["wkb_type"] = QgsWkbTypes.displayString(lyr.wkbType())
-        info["feature_count"] = int(lyr.featureCount())
-        info["selected_count"] = int(lyr.selectedFeatureCount())
+        fc_info = fast_feature_count(lyr)
+        info["feature_count"] = fc_info if fc_info is not None else "remote_stream"
+        info["selected_count"] = int(lyr.selectedFeatureCount()) if hasattr(lyr, "selectedFeatureCount") else 0
         info["fields"] = [
             {"name": f.name(), "type": f.typeName(), "is_numeric": bool(f.isNumeric()), "length": f.length(), "precision": f.precision()}
             for f in lyr.fields()
@@ -206,10 +213,13 @@ def _get_field_statistics(args: dict[str, Any]) -> dict[str, Any]:
         return tool_error(f"Field '{field}' not found on '{lyr.name()}'. Available: {[f.name() for f in flds]}")
 
     fld = QgsField(flds.field(idx))
+    req_attr = build_no_geom_request([idx])
     nulls = 0
     if fld.isNumeric():
         vals: list[float] = []
-        for feat in lyr.getFeatures():
+        for r_i, feat in enumerate(lyr.getFeatures(req_attr)):
+            if (r_i & 1023) == 0 and is_run_cancelled():
+                return tool_error("Statistics scan cancelled by user.", code="CANCELLED")
             v = clean_attr_value(feat[idx])
             if v is None:
                 nulls += 1
@@ -244,7 +254,9 @@ def _get_field_statistics(args: dict[str, Any]) -> dict[str, Any]:
         }
 
     freq: dict[str, int] = {}
-    for feat in lyr.getFeatures():
+    for r_i, feat in enumerate(lyr.getFeatures(req_attr)):
+        if (r_i & 1023) == 0 and is_run_cancelled():
+            return tool_error("Statistics scan cancelled by user.", code="CANCELLED")
         v = clean_attr_value(feat[idx])
         if v is None or str(v) == "":
             nulls += 1
@@ -365,6 +377,7 @@ def _manage_layer_tree(args: dict[str, Any]) -> dict[str, Any]:
         if lyr is None:
             return tool_error("Layer not found.")
         lname = lyr.name()
+        stop_and_wait_canvas_rendering()
         proj.removeMapLayer(lyr.id())
         return {"status": "ok", "removed_layer": lname}
     return tool_error(f"Unsupported action '{action}'.")
@@ -421,8 +434,9 @@ def _add_data(args: dict[str, Any]) -> dict[str, Any]:
         return tool_error(f"QGIS could not open `{uri}` with provider `{provider}`.")
     proj = QgsProject.instance()
     add_layer_cartographic(proj, lyr)
+    canvas_sync = sync_canvas_after_layer_load(lyr, zoom_if_needed=True)
     tier = CARTOGRAPHIC_TIER_NAMES.get(layer_cartographic_rank(lyr), "layer")
-    return {"status": "ok", "layer_name": lyr.name(), "layer_id": lyr.id(), "crs": lyr.crs().authid(), "cartographic_tier": tier}
+    return {"status": "ok", "layer_name": lyr.name(), "layer_id": lyr.id(), "crs": lyr.crs().authid(), "cartographic_tier": tier, "canvas_sync": canvas_sync}
 
 
 def _export_layer(args: dict[str, Any]) -> dict[str, Any]:
