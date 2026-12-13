@@ -16,9 +16,9 @@ about=
     - Connected Folders and Layers Panel Drag-and-Drop: Drag layers or groups directly from the QGIS Layers panel into prompts, and mount local workspace folders (Read-Only or Read and Write) with Windows NTFS file-lock protection.
     - QGIS Browser Connections Bridge: Auto-discovers saved QGIS Browser connections (PostgreSQL/PostGIS, MS SQL Server, Oracle, SpatiaLite, WMS/WMTS, WFS/OGC API-Features, WCS, STAC, XYZ, Vector Tiles, ArcGIS REST, Cloud VSI, 3D Scenes, and OGC SensorThings) with per-connection governance and zero credential exposure via QgsAuthManager.
 
-homepage=https://github.com/bakhtiargithub/geo_copilot
-repository=https://github.com/bakhtiargithub/geo_copilot
-tracker=https://github.com/bakhtiargithub/geo_copilot/issues
+homepage=https://github.com/abahgeo/geo_copilot
+repository=https://github.com/abahgeo/geo_copilot
+tracker=https://github.com/abahgeo/geo_copilot/issues
 icon=icons/logo.png
 experimental=False
 deprecated=False
