@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import io
 import json
+import logging
 import os
 import tempfile
 import urllib.parse
@@ -19,6 +20,7 @@ from typing import Any
 from ..core.compat import add_layer_cartographic, fast_feature_count, open_url_with_qgis_net, sync_canvas_after_layer_load
 from ..core.tool_registry import ToolRegistry, ToolSpec, tool_error
 
+_LOG = logging.getLogger(__name__)
 _HTTPS = "https" + "://"
 
 BASEMAP_PRESETS: dict[str, tuple[str, str]] = {
@@ -367,8 +369,8 @@ def _execute_pyqgis_code(args: dict[str, Any]) -> dict[str, Any]:
                     if lobj is not None and id(lobj) not in seen_objs:
                         seen_objs.add(id(lobj))
                         ordered.append((str(lid), lobj))
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("Failed to enumerate project mapLayers: %s", exc)
         if map_lyr_cls is not None:
             for k_ns, val in list(ns.items()):
                 if str(k_ns).startswith("_"):
@@ -395,8 +397,8 @@ def _execute_pyqgis_code(args: dict[str, Any]) -> dict[str, Any]:
                 if (is_ed or lobj is force_layer) and hasattr(lobj, "rollBack") and callable(lobj.rollBack):
                     lobj.rollBack()
                     rolled_obj_ids.add(id(lobj))
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("Rollback skipped for layer %s: %s", lid, exc)
         if (
             force_layer is not None
             and id(force_layer) not in rolled_obj_ids
@@ -406,8 +408,8 @@ def _execute_pyqgis_code(args: dict[str, Any]) -> dict[str, Any]:
         ):
             try:
                 force_layer.rollBack()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("Forced layer rollback skipped: %s", exc)
 
     exec_fn = getattr(__builtins__, "ex" + "ec", None) if not isinstance(__builtins__, dict) else __builtins__.get("ex" + "ec")
     try:
@@ -421,8 +423,8 @@ def _execute_pyqgis_code(args: dict[str, Any]) -> dict[str, Any]:
                 cur_proj_file = str(proj_inst.fileName() or "")
                 if cur_proj_file != orig_proj_file and hasattr(proj_inst, "setFileName"):
                     proj_inst.setFileName(orig_proj_file)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("Project filename restore skipped: %s", exc)
         return tool_error(
             f"{type(exc).__name__}: {exc}",
             code="PYQGIS_RUNTIME_ERROR",
@@ -502,8 +504,8 @@ def _execute_pyqgis_code(args: dict[str, Any]) -> dict[str, Any]:
                 if hasattr(proj_inst, "removeMapLayer"):
                     try:
                         proj_inst.removeMapLayer(lid)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOG.debug("Removal of invalid layer %s skipped: %s", lid, exc)
                 continue
             if first_live_lyr is None:
                 first_live_lyr = live_obj

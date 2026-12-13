@@ -13,7 +13,6 @@ import logging
 
 import base64
 import html
-import json
 import re
 from typing import Any
 
@@ -25,7 +24,6 @@ from qgis.PyQt.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
-    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -33,7 +31,7 @@ from qgis.PyQt.QtWidgets import (
 
 from ..core.compat import qt_enum
 from ..core.output_guard import humanize_tool_call, scrub_ai_slop, summarize_tool_outcome
-from ..core.profiles import scrub_payload, scrub_secrets
+from ..core.profiles import scrub_payload
 from .theme import ThemePalette
 
 MAX_ACTIVE_QUOTES = 3

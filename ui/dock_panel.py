@@ -929,8 +929,8 @@ class GeoCopilotDock(_BaseDockWidget):
                                 for lid in list(proj.mapLayers().keys()):
                                     try:
                                         ltv.refreshLayerSymbology(lid)
-                                    except Exception:
-                                        pass
+                                    except Exception as sym_exc:
+                                        _LOG.debug("Layer symbology refresh skipped for %s: %s", lid, sym_exc)
                         if hasattr(ltv, "viewport") and ltv.viewport() is not None:
                             ltv.viewport().update()
             except Exception as exc:

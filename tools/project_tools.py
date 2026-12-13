@@ -23,7 +23,6 @@ from ..core.compat import (
     make_coord_transform,
     qgis_no_geometry_flag,
     reattach_canvas_layers,
-    sanitize_windows_filename,
     sort_layer_tree_cartographic,
     stop_and_wait_canvas_rendering,
     sync_canvas_after_layer_load,
@@ -275,7 +274,7 @@ def _get_field_statistics(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _evaluate_expression(args: dict[str, Any]) -> dict[str, Any]:
-    from qgis.core import QgsExpression, QgsExpressionContext, QgsExpressionContextUtils, QgsProject
+    from qgis.core import QgsExpression, QgsExpressionContext, QgsExpressionContextUtils
 
     expr_str = str(args.get("expression") or "").strip()
     exp = QgsExpression(expr_str)

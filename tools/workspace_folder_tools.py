@@ -390,7 +390,6 @@ def _manage_files(args: dict[str, Any], settings: SettingsStore) -> dict[str, An
 
 
 def _load_to_canvas(args: dict[str, Any], settings: SettingsStore) -> dict[str, Any]:
-    import qgis.utils
     from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
 
     src_raw = str(args.get("source_path") or args.get("path") or "").strip()

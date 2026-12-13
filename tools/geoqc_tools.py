@@ -30,8 +30,6 @@ import re
 import sqlite3
 from typing import Any
 
-from qgis.PyQt.QtGui import QColor
-
 from ..core.compat import (
     add_layer_cartographic,
     detach_locked_canvas_layers,

@@ -29,7 +29,6 @@ from ..core.compat import (
     clean_attr_value,
     detach_locked_canvas_layers,
     fast_feature_count,
-    is_raster_layer,
     is_run_cancelled,
     is_vector_layer,
     make_coord_transform,
